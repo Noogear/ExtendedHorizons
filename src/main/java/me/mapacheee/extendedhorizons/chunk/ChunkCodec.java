@@ -35,6 +35,7 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import net.minecraft.world.level.levelgen.Heightmap;
+import org.bukkit.World;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -65,7 +66,11 @@ final class ChunkCodec {
   }
 
   record LoadedSnapshot(int x, int z, LevelChunkSection[] sections, Map<Heightmap.Types, long[]> heights,
-    List<EntityRecord> entities, DataLayer[] skyLight, DataLayer[] blockLight, boolean strippedContainers) {
+    List<EntityRecord> entities, DataLayer[] skyLight, DataLayer[] blockLight,
+    ChunkShell.NeighborBorders neighborBorders, boolean strippedContainers) {
+  }
+
+  record EncodeOptions(ChunkMask mask, ChunkShell.Options shellOptions, boolean stripContainers, boolean updates) {
   }
 
   static boolean needsAsyncEncode(ServerLevel level, ChunkMask mask, boolean surfaceShell) {
@@ -117,7 +122,7 @@ final class ChunkCodec {
     return emptyChunk(level, chunkX, chunkZ, hasFullSky, updates);
   }
 
-  static LoadedSnapshot captureLoaded(ServerLevel level, ChunkAccess chunk, ChunkMask mask, boolean stripContainers) {
+  static LoadedSnapshot captureLoaded(World world, ServerLevel level, ChunkAccess chunk, EncodeOptions options) {
     if (!chunk.isLightCorrect()) {
       return null;
     }
@@ -126,9 +131,14 @@ final class ChunkCodec {
     for (int i = 0; i < liveSections.length; i++) {
       sections[i] = liveSections[i].copy();
     }
+    ChunkMask mask = options.mask();
+    boolean stripContainers = options.stripContainers();
     var pos = chunk.getPos();
     int chunkX = PacketAccess.x(pos);
     int chunkZ = PacketAccess.z(pos);
+    ChunkShell.NeighborBorders neighborBorders = options.shellOptions() != null && ChunkShell.supported(level)
+      ? ChunkShell.captureNeighborBorders(world, level, chunkX, chunkZ, sections.length)
+      : null;
     var lightEngine = level.getChunkSource().getLightEngine();
     int minSection = level.getMinSectionY();
     DataLayer[] skyLight = new DataLayer[sections.length + 2];
@@ -193,16 +203,16 @@ final class ChunkCodec {
         heights.put(entry.getKey(), entry.getValue().getRawData().clone());
       }
     }
-    return new LoadedSnapshot(chunkX, chunkZ, sections, heights, entities, skyLight, blockLight, strippedContainers);
+    return new LoadedSnapshot(chunkX, chunkZ, sections, heights, entities, skyLight, blockLight, neighborBorders, strippedContainers);
   }
 
-  static ChunkData encodeLoaded(ServerLevel level, LoadedSnapshot snapshot, ChunkMask mask,
-    boolean surfaceShell, boolean updates) {
-    ChunkShell.Result shellResult = surfaceShell
-      ? ChunkShell.apply(level, snapshot.sections(), snapshot.skyLight(), snapshot.blockLight())
+  static ChunkData encodeLoaded(ServerLevel level, LoadedSnapshot snapshot, EncodeOptions options) {
+    ChunkShell.Result shellResult = options.shellOptions() != null
+      ? ChunkShell.apply(level, snapshot.sections(), snapshot.skyLight(), snapshot.blockLight(),
+        snapshot.neighborBorders(), options.shellOptions())
       : ChunkShell.Result.NONE;
-    if (mask != null) {
-      mask.apply(level, snapshot.sections());
+    if (options.mask() != null) {
+      options.mask().apply(level, snapshot.sections());
     }
     List<EntityRecord> entities = snapshot.entities();
     if (shellResult != ChunkShell.Result.NONE && !entities.isEmpty()) {
@@ -210,9 +220,9 @@ final class ChunkCodec {
         .filter(entity -> shellResult.keepBlock(entity.pos().getX(), entity.pos().getY(), entity.pos().getZ()))
         .toList();
     }
-    boolean modified = shellResult.modified() || mask != null || snapshot.strippedContainers();
+    boolean modified = shellResult.modified() || options.mask() != null || snapshot.strippedContainers();
     return encode(level, snapshot.x(), snapshot.z(), snapshot.sections(), snapshot.heights(), entities,
-      output -> writeLight(output, snapshot.skyLight(), snapshot.blockLight()), updates, modified, shellResult.surfaceMaxY());
+      output -> writeLight(output, snapshot.skyLight(), snapshot.blockLight()), options.updates(), modified, shellResult.surfaceMaxY());
   }
 
   static ChunkData loadedDirect(ServerLevel level, LevelChunk chunk, boolean updates) {
@@ -275,8 +285,7 @@ final class ChunkCodec {
     }
   }
 
-  static DiskResult disk(ServerLevel level, int x, int z, CompoundTag tag, ChunkMask mask,
-    boolean surfaceShell, boolean stripContainers, boolean updates) {
+  static DiskResult disk(ServerLevel level, int x, int z, CompoundTag tag, EncodeOptions options) {
     int version = tag.getIntOr("DataVersion", -1);
     int currentVersion = SharedConstants.getCurrentVersion().dataVersion().version();
     if (version < 0 || version > currentVersion) {
@@ -329,7 +338,7 @@ final class ChunkCodec {
       }
     }
     if (allAir && !biomeRetrogen) {
-      ChunkData emptyChunk = tryEmptyFromLayers(level, x, z, skyLight, blockLight, updates);
+      ChunkData emptyChunk = tryEmptyFromLayers(level, x, z, skyLight, blockLight, options.updates());
       if (emptyChunk != null) {
         return new DiskResult(emptyChunk, null);
       }
@@ -343,15 +352,17 @@ final class ChunkCodec {
         sections[i] = empty;
       }
     }
-    ChunkShell.Result shellResult = surfaceShell ? ChunkShell.apply(level, sections, skyLight, blockLight) : ChunkShell.Result.NONE;
-    if (mask != null) {
-      mask.apply(level, sections);
+    ChunkShell.Result shellResult = options.shellOptions() != null
+      ? ChunkShell.apply(level, sections, skyLight, blockLight, null, options.shellOptions())
+      : ChunkShell.Result.NONE;
+    if (options.mask() != null) {
+      options.mask().apply(level, sections);
     }
     boolean[] stripped = new boolean[1];
-    List<EntityRecord> entities = diskBlockEntities(level, data, sections, shellResult, stripContainers, stripped);
-    boolean modified = biomeRetrogen || shellResult.modified() || mask != null || stripped[0];
+    List<EntityRecord> entities = diskBlockEntities(level, data, sections, shellResult, options.stripContainers(), stripped);
+    boolean modified = biomeRetrogen || shellResult.modified() || options.mask() != null || stripped[0];
     ChunkData chunk = encode(level, x, z, sections, data.heightmaps(), entities,
-      output -> writeLight(output, skyLight, blockLight), updates, modified, shellResult.surfaceMaxY());
+      output -> writeLight(output, skyLight, blockLight), options.updates(), modified, shellResult.surfaceMaxY());
     return new DiskResult(chunk, chunk == null ? DiskIssue.SIZE : null);
   }
 

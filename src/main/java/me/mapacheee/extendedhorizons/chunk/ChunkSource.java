@@ -53,6 +53,7 @@ public final class ChunkSource implements AutoCloseable {
   private final Cache<ChunkData.Signature, ChunkData> updateBaselines;
   private final Set<Block> hiddenBlocks;
   private final boolean surfaceShell;
+  private final ChunkShell.Options shellOptions;
   private final boolean stripNonRenderedContainers;
   private final Map<ServerLevel, ChunkMask> masks = new ConcurrentHashMap<>();
   private final LongAdder hits = new LongAdder();
@@ -92,8 +93,13 @@ public final class ChunkSource implements AutoCloseable {
       })
       .build();
     this.hiddenBlocks = antiXray.enabled() ? antiXray.blocks() : Set.of();
-    this.surfaceShell = settings.culling().surfaceShell().enabled();
-    this.stripNonRenderedContainers = this.surfaceShell && settings.culling().surfaceShell().stripNonRenderedContainers();
+    Config.SurfaceShell shellCfg = settings.culling().surfaceShell();
+    this.surfaceShell = shellCfg.enabled();
+    this.shellOptions = new ChunkShell.Options(
+      shellCfg.thickness(),
+      shellCfg.adaptiveUnderground(),
+      shellCfg.normalizeInnerOres());
+    this.stripNonRenderedContainers = this.surfaceShell && shellCfg.stripNonRenderedContainers();
     this.permits = new Semaphore(maxInFlight);
     for (var issue : ChunkCodec.DiskIssue.values()) {
       this.diskIssues.put(issue, new LongAdder());
@@ -356,7 +362,9 @@ public final class ChunkSource implements AutoCloseable {
           this.finish(job, data, null);
           return;
         }
-        ChunkCodec.LoadedSnapshot snapshot = ChunkCodec.captureLoaded(level, chunk, mask, stripContainers);
+        var encodeOptions = new ChunkCodec.EncodeOptions(
+          mask, useShell ? this.shellOptions : null, stripContainers, this.revisions != null);
+        ChunkCodec.LoadedSnapshot snapshot = ChunkCodec.captureLoaded(world, level, chunk, encodeOptions);
         if (snapshot == null) {
           this.finish(job, null, null);
           return;
@@ -368,7 +376,7 @@ public final class ChunkSource implements AutoCloseable {
                 this.finish(job, null, null);
                 return;
               }
-              ChunkData data = ChunkCodec.encodeLoaded(level, snapshot, mask, useShell, this.revisions != null);
+              ChunkData data = ChunkCodec.encodeLoaded(level, snapshot, encodeOptions);
               if (job.recoveringLight && data != null) {
                 this.recoveredLight.increment();
               }
@@ -410,8 +418,12 @@ public final class ChunkSource implements AutoCloseable {
                 return;
               }
               boolean useShell = job.key.shelled();
-              var result = ChunkCodec.disk(level, job.key.x(), job.key.z(), tag, this.mask(level),
-                useShell, useShell && this.stripNonRenderedContainers, this.revisions != null);
+              var encodeOptions = new ChunkCodec.EncodeOptions(
+                this.mask(level),
+                useShell ? this.shellOptions : null,
+                useShell && this.stripNonRenderedContainers,
+                this.revisions != null);
+              var result = ChunkCodec.disk(level, job.key.x(), job.key.z(), tag, encodeOptions);
               if (result.issue() != null) {
                 this.diskIssues.get(result.issue()).increment();
                 job.diskUnavailable = result.issue() != ChunkCodec.DiskIssue.LIGHT;

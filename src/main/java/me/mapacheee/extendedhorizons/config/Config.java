@@ -61,7 +61,7 @@ public record Config(
   ) {
 
     public Culling {
-      surfaceShell = surfaceShell == null ? new SurfaceShell(null, null) : surfaceShell;
+      surfaceShell = surfaceShell == null ? new SurfaceShell(null, null, null, null, null) : surfaceShell;
       deferNativePromotion = deferNativePromotion == null || deferNativePromotion;
       bedrockSkipShell = bedrockSkipShell == null || bedrockSkipShell;
     }
@@ -70,11 +70,17 @@ public record Config(
   @ConfigSerializable
   public record SurfaceShell(
     Boolean enabled,
+    @Setting("thickness") @OptionalNode Integer thickness,
+    @Setting("adaptive-underground") @OptionalNode Boolean adaptiveUnderground,
+    @Setting("normalize-inner-ores") @OptionalNode Boolean normalizeInnerOres,
     @Setting("strip-non-rendered-containers") @OptionalNode Boolean stripNonRenderedContainers
   ) {
 
     public SurfaceShell {
       enabled = enabled == null || enabled;
+      thickness = bounded("culling.surface-shell.thickness", thickness, 2, 1, 3);
+      adaptiveUnderground = adaptiveUnderground == null || adaptiveUnderground;
+      normalizeInnerOres = normalizeInnerOres == null || normalizeInnerOres;
       stripNonRenderedContainers = stripNonRenderedContainers == null || stripNonRenderedContainers;
     }
   }

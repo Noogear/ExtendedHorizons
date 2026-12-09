@@ -2,7 +2,6 @@ package me.mapacheee.extendedhorizons.chunk;
 
 import org.junit.jupiter.api.Test;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -15,232 +14,204 @@ class ChunkShellTest {
     grid[y][w] |= 1L << bit;
   }
 
-  private static void clearBit(long[][] grid, int x, int y, int z) {
-    int w = z >>> 2;
-    int bit = ((z & 3) << 4) | x;
-    grid[y][w] &= ~(1L << bit);
-  }
-
   private static boolean getBit(long[][] grid, int x, int y, int z) {
     int w = z >>> 2;
     int bit = ((z & 3) << 4) | x;
     return ((grid[y][w] >>> bit) & 1L) != 0L;
   }
 
-  private static void fillSolidLayer(long[][] opaque, int y) {
+  private static void fillOpenLayer(long[][] open, int y) {
     for (int w = 0; w < 4; w++) {
-      opaque[y][w] = -1L;
+      open[y][w] = -1L;
     }
   }
 
   @Test
-  void preservesSurfaceShellAndUnifiesSealedUndergroundCave() {
-    int height = 32;
-    long[][] opaque = new long[height][4];
-    long[][] seeds = new long[height][4];
+  void preservesTwoBlockThickSurfaceShellAndCullsDeepCore() {
+    int activeSecs = 2;
+    int height = activeSecs * 16;
+    long[][] open = new long[height][4];
 
-    for (int y = 0; y <= 20; y++) {
-      fillSolidLayer(opaque, y);
-    }
-    for (int y = 5; y <= 10; y++) {
-      for (int z = 4; z <= 11; z++) {
-        for (int x = 4; x <= 11; x++) {
-          clearBit(opaque, x, y, z);
-        }
-      }
-    }
-    for (int w = 0; w < 4; w++) {
-      seeds[height - 1][w] = ~opaque[height - 1][w];
+    // Open sky above y = 20 (y = 21..31 are open air; y = 0..20 are solid terrain).
+    for (int y = 21; y < height; y++) {
+      fillOpenLayer(open, y);
     }
 
-    long[][] exterior = ChunkShell.floodFillExterior(opaque, seeds, height);
-    long[][] keep = ChunkShell.computeKeepMask(exterior, height, 18);
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, 0, true);
 
-    assertTrue(getBit(exterior, 8, 21, 8));
-    assertTrue(getBit(keep, 8, 20, 8));
-    assertFalse(getBit(keep, 8, 19, 8));
-    assertFalse(getBit(exterior, 8, 7, 8));
-    assertFalse(getBit(keep, 8, 7, 8));
-    assertFalse(getBit(keep, 4, 7, 8));
-    assertTrue(getBit(keep, 0, 19, 8));
-    assertFalse(getBit(keep, 0, 17, 8));
+    assertTrue(getBit(keep, 8, 21, 8)); // open air
+    assertTrue(getBit(keep, 8, 20, 8)); // layer 1 visible surface
+    assertTrue(getBit(keep, 8, 19, 8)); // layer 2 physical shell thickness
+    assertFalse(getBit(keep, 8, 18, 8)); // layer 3 deep core culled
+    assertFalse(getBit(keep, 8, 5, 8)); // deep solid culled
   }
 
   @Test
-  void preservesOverhangAndSideOpeningViaPerimeterSkySeed() {
-    int height = 32;
-    long[][] opaque = new long[height][4];
-    long[][] seeds = new long[height][4];
+  void preservesSealedUndergroundRoomAndWallsWithZeroError() {
+    int activeSecs = 2;
+    int height = activeSecs * 16;
+    long[][] open = new long[height][4];
 
-    for (int y = 0; y <= 24; y++) {
-      fillSolidLayer(opaque, y);
-    }
-    for (int y = 12; y <= 15; y++) {
-      for (int z = 6; z <= 9; z++) {
-        for (int x = 0; x <= 10; x++) {
-          clearBit(opaque, x, y, z);
-        }
-      }
-      setBit(seeds, 0, y, 7);
-    }
-    for (int w = 0; w < 4; w++) {
-      seeds[height - 1][w] = ~opaque[height - 1][w];
-    }
-
-    long[][] exterior = ChunkShell.floodFillExterior(opaque, seeds, height);
-    long[][] keep = ChunkShell.computeKeepMask(exterior, height, 32);
-
-    assertTrue(getBit(exterior, 10, 13, 7));
-    assertTrue(getBit(keep, 11, 13, 7));
-    assertTrue(getBit(keep, 5, 16, 7));
-    assertTrue(getBit(keep, 5, 11, 7));
-    assertFalse(getBit(keep, 12, 13, 7));
-  }
-
-  @Test
-  void penetratesTransparentGlassToPreserveVisibleRoomInterior() {
-    int height = 24;
-    long[][] opaque = new long[height][4];
-    long[][] seeds = new long[height][4];
-
-    for (int y = 0; y <= 5; y++) {
-      fillSolidLayer(opaque, y);
-    }
+    // Completely sealed underground hall at x=5..10, y=6..10, z=5..10 (no sky connection).
     for (int y = 6; y <= 10; y++) {
-      for (int z = 4; z <= 11; z++) {
-        for (int x = 4; x <= 11; x++) {
-          boolean border = y == 10 || x == 4 || x == 11 || z == 4 || z == 11;
-          boolean window = x == 4 && (y == 7 || y == 8) && (z == 7 || z == 8);
-          if (border && !window) {
-            setBit(opaque, x, y, z);
+      for (int z = 5; z <= 10; z++) {
+        for (int x = 5; x <= 10; x++) {
+          setBit(open, x, y, z);
+        }
+      }
+    }
+
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, 0, false);
+
+    // Interior air is 100% preserved.
+    assertTrue(getBit(keep, 7, 8, 7));
+    // Layer 1 wall & ceiling & floor preserved.
+    assertTrue(getBit(keep, 4, 8, 7));
+    assertTrue(getBit(keep, 7, 11, 7));
+    assertTrue(getBit(keep, 7, 5, 7));
+    // Layer 2 thick wall preserved.
+    assertTrue(getBit(keep, 3, 8, 7));
+    assertTrue(getBit(keep, 7, 12, 7));
+    // Layer 3+ deep rock culled.
+    assertFalse(getBit(keep, 2, 8, 7));
+    assertFalse(getBit(keep, 7, 13, 7));
+  }
+
+  @Test
+  void preservesFloatingIslandThicknessOnAllSixSidesWhileCullingCore() {
+    int activeSecs = 2;
+    int height = activeSecs * 16;
+    long[][] open = new long[height][4];
+
+    // Everything is open air EXCEPT a 10x10x10 floating island at x=3..12, y=10..19, z=3..12.
+    for (int y = 0; y < height; y++) {
+      for (int z = 0; z < 16; z++) {
+        for (int x = 0; x < 16; x++) {
+          boolean insideIsland = x >= 3 && x <= 12 && y >= 10 && y <= 19 && z >= 3 && z <= 12;
+          if (!insideIsland) {
+            setBit(open, x, y, z);
           }
         }
       }
     }
-    for (int w = 0; w < 4; w++) {
-      seeds[height - 1][w] = ~opaque[height - 1][w];
-    }
 
-    long[][] exterior = ChunkShell.floodFillExterior(opaque, seeds, height);
-    long[][] keep = ChunkShell.computeKeepMask(exterior, height, 24);
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, 0, true);
 
-    assertTrue(getBit(exterior, 7, 7, 7));
-    assertTrue(getBit(keep, 11, 7, 7));
-    assertTrue(getBit(keep, 7, 5, 7));
-    assertFalse(getBit(keep, 7, 4, 7));
-  }
-
-  @Test
-  void convergesAcrossMultiTurnUpAndDownWindingCave() {
-    int height = 32;
-    long[][] opaque = new long[height][4];
-    long[][] seeds = new long[height][4];
-
-    for (int y = 0; y <= 24; y++) {
-      fillSolidLayer(opaque, y);
-    }
-    // Shaft down at (2, 24..10, 2), tunnel across at y=10 (x=2..12), then chimney UP at (12, 10..20, 2).
-    for (int y = 10; y <= 24; y++) {
-      clearBit(opaque, 2, y, 2);
-    }
-    for (int x = 2; x <= 12; x++) {
-      clearBit(opaque, x, 10, 2);
-    }
-    for (int y = 10; y <= 20; y++) {
-      clearBit(opaque, 12, y, 2);
-    }
-    for (int w = 0; w < 4; w++) {
-      seeds[height - 1][w] = ~opaque[height - 1][w];
-    }
-
-    long[][] exterior = ChunkShell.floodFillExterior(opaque, seeds, height);
-    long[][] keep = ChunkShell.computeKeepMask(exterior, height, 32);
-
-    // Bidirectional vertical passes must reach the top of the rising inner chimney.
-    assertTrue(getBit(exterior, 12, 20, 2));
-    assertTrue(getBit(keep, 12, 21, 2));
-    assertFalse(getBit(keep, 8, 15, 8));
-  }
-
-  @Test
-  void preservesFloatingIslandShellOnAllSidesWhileUnifyingCore() {
-    int height = 32;
-    long[][] opaque = new long[height][4];
-    long[][] seeds = new long[height][4];
-
-    // Floating solid cube at x=4..11, y=10..17, z=4..11 surrounded by open air.
-    for (int y = 10; y <= 17; y++) {
-      for (int z = 4; z <= 11; z++) {
-        for (int x = 4; x <= 11; x++) {
-          setBit(opaque, x, y, z);
-        }
-      }
-    }
-    for (int w = 0; w < 4; w++) {
-      seeds[height - 1][w] = ~opaque[height - 1][w];
-    }
-
-    long[][] exterior = ChunkShell.floodFillExterior(opaque, seeds, height);
-    long[][] keep = ChunkShell.computeKeepMask(exterior, height, 32);
-
-    // Top, bottom, and side faces of the floating island are preserved; its interior core is unified.
-    assertTrue(getBit(keep, 7, 17, 7));
+    // Air underneath the island is 100% preserved (zero floating-island bug).
+    assertTrue(getBit(keep, 7, 9, 7));
+    assertTrue(getBit(keep, 7, 0, 7));
+    // Bottom, top, and side faces + 2nd-layer thickness preserved.
     assertTrue(getBit(keep, 7, 10, 7));
-    assertTrue(getBit(keep, 4, 14, 7));
-    assertFalse(getBit(keep, 7, 14, 7));
+    assertTrue(getBit(keep, 7, 11, 7));
+    assertTrue(getBit(keep, 7, 19, 7));
+    assertTrue(getBit(keep, 7, 18, 7));
+    assertTrue(getBit(keep, 3, 15, 7));
+    assertTrue(getBit(keep, 4, 15, 7));
+    // Deep center of the 10x10x10 island (distance 5 from surface) is culled.
+    assertFalse(getBit(keep, 7, 15, 7));
   }
 
   @Test
-  void earlyStopAtSolidBarrierMatchesFullHeightScanExactly() {
-    int height = 48; // 3 sections: s0 (0..15 cave), s1 (16..31 solid barrier), s2 (32..47 surface)
-    long[][] opaque = new long[height][4];
-    long[][] seeds = new long[height][4];
+  void adaptiveUndergroundUsesK2AboveZeroAndK1BelowZero() {
+    int activeSecs = 2; // s0 = sectionY -1 (Y=-16..-1), s1 = sectionY 0 (Y=0..15)
+    int height = activeSecs * 16;
+    long[][] open = new long[height][4];
 
-    for (int y = 0; y <= 38; y++) {
-      fillSolidLayer(opaque, y);
-    }
-    // Deep sealed cave in s0 (y = 4..11) below the solid barrier s1 (y = 16..31).
-    for (int y = 4; y <= 11; y++) {
-      for (int z = 3; z <= 12; z++) {
-        for (int x = 3; x <= 12; x++) {
-          clearBit(opaque, x, y, z);
-        }
-      }
-    }
-    for (int w = 0; w < 4; w++) {
-      seeds[height - 1][w] = ~opaque[height - 1][w];
-    }
+    // Open single-voxel pocket in deep underground (s0: y=8) and above Y=0 (s1: y=24).
+    setBit(open, 8, 8, 8);
+    setBit(open, 8, 24, 8);
 
-    int seamGuardMinY = 32;
-    long[][] fullKeep = ChunkShell.computeKeepMask(ChunkShell.floodFillExterior(opaque, seeds, 0, height), 0, height, seamGuardMinY);
-    long[][] fastKeep = ChunkShell.computeKeepMask(ChunkShell.floodFillExterior(opaque, seeds, 16, height), 16, height, seamGuardMinY);
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, -1, true);
 
-    for (int y = 0; y < height; y++) {
-      assertArrayEquals(fullKeep[y], fastKeep[y], "Mismatch at y=" + y);
-    }
+    // Below Y=0 (s0): K=1 only (distance 1 kept, distance 2 culled).
+    assertTrue(getBit(keep, 8, 8, 8));
+    assertTrue(getBit(keep, 9, 8, 8));
+    assertFalse(getBit(keep, 10, 8, 8));
+
+    // Above Y=0 (s1): K=2 (distance 1 and 2 kept, distance 3 culled).
+    assertTrue(getBit(keep, 8, 24, 8));
+    assertTrue(getBit(keep, 9, 24, 8));
+    assertTrue(getBit(keep, 10, 24, 8));
+    assertFalse(getBit(keep, 11, 24, 8));
   }
 
   @Test
-  void preservesFlatTopLayerAtSectionCeiling() {
-    int height = 32;
-    long[][] opaque = new long[height][4];
-    long[][] seeds = new long[height][4];
-    // Completely solid flat island/rooftop flush with y == height - 1 (ly == 15 of highestSection)
-    for (int y = 0; y < height; y++) {
-      for (int w = 0; w < 4; w++) {
-        opaque[y][w] = -1L;
-      }
-    }
-    long[][] exterior = ChunkShell.floodFillExterior(opaque, seeds, 0, height);
-    long[][] keep = ChunkShell.computeKeepMask(exterior, 0, height, height);
+  void supportsThreeBlockThickShellWhenConfigured() {
+    int activeSecs = 1;
+    long[][] open = new long[16][4];
+    setBit(open, 8, 8, 8);
 
-    // Every single voxel on y == height - 1 is exposed to open sky above and must be kept verbatim.
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 3, 0, false);
+
+    assertTrue(getBit(keep, 9, 8, 8)); // dist 1
+    assertTrue(getBit(keep, 10, 8, 8)); // dist 2
+    assertTrue(getBit(keep, 11, 8, 8)); // dist 3
+    assertFalse(getBit(keep, 12, 8, 8)); // dist 4 culled
+  }
+
+  @Test
+  void preservesFlatTopLayerFlushWithSectionCeiling() {
+    int activeSecs = 2;
+    int height = activeSecs * 16;
+    long[][] open = new long[height][4]; // completely solid below y = height
+
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, 0, false);
+
+    // Top 2 layers exposed to open air above activeSecs are preserved; layer 3 below is culled.
     for (int w = 0; w < 4; w++) {
       assertEquals(-1L, keep[height - 1][w]);
+      assertEquals(-1L, keep[height - 2][w]);
+      assertEquals(0L, keep[height - 3][w]);
     }
-    // Buried interior voxels below y == height - 1 remain culled.
+  }
+
+  @Test
+  void preservesBuildLimitSolidTopWhenActiveSectionsEqualTotalSections() {
+    int activeSecs = 2;
+    int height = activeSecs * 16;
+    long[][] open = new long[height][4];
+
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, 0, false);
+
+    // Space above world build limit is open sky: top 2 layers kept, 3rd layer below culled.
     for (int w = 0; w < 4; w++) {
-      assertEquals(0L, keep[height - 2][w]);
+      assertEquals(-1L, keep[height - 1][w]);
+      assertEquals(-1L, keep[height - 2][w]);
+      assertEquals(0L, keep[height - 3][w]);
     }
+  }
+
+  @Test
+  void fillSkippedSectionsClearsStaleScratchAndPreservesAllOpenBlockEntities() {
+    int activeSecs = 4;
+    int height = activeSecs * 16;
+    long[][] keep = new long[height][4];
+
+    // Simulate stale ThreadLocal<Scratch> bits left over from a previous chunk.
+    for (int y = 0; y < height; y++) {
+      for (int w = 0; w < 4; w++) {
+        keep[y][w] = 0x5555555555555555L;
+      }
+    }
+
+    byte[] kind = new byte[] {
+      ChunkShell.KIND_ALL_SOLID_UNIFORM,
+      ChunkShell.KIND_ALL_SOLID_MIXED,
+      ChunkShell.KIND_ALL_OPEN,
+      ChunkShell.KIND_MIXED
+    };
+    boolean[] needWork = new boolean[] {false, false, false, true};
+
+    ChunkShell.fillSkippedSections(keep, kind, needWork, activeSecs);
+    var result = new ChunkShell.Result(keep, 0, height, true, height - 1);
+
+    // Skipped KIND_ALL_SOLID_UNIFORM & collapsed KIND_ALL_SOLID_MIXED must be zeroed (no stale leakage).
+    assertFalse(result.keepBlock(0, 0, 0));
+    assertFalse(result.keepBlock(2, 16, 0));
+    // Skipped KIND_ALL_OPEN must be all-1s so block entities (chests, signs, beds) are never dropped.
+    assertTrue(result.keepBlock(1, 32, 0));
+    assertTrue(result.keepBlock(15, 47, 15));
+    // Active needWork section must remain untouched by fillSkippedSections.
+    assertEquals(0x5555555555555555L, keep[48][0]);
   }
 }
