@@ -1,6 +1,24 @@
 package me.mapacheee.extendedhorizons.chunk;
 
+import net.minecraft.SharedConstants;
+import net.minecraft.core.Holder;
+import net.minecraft.core.IdMap;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.Strategy;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+
+import java.util.Iterator;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -213,5 +231,219 @@ class ChunkShellTest {
     assertTrue(result.keepBlock(15, 47, 15));
     // Active needWork section must remain untouched by fillSkippedSections.
     assertEquals(0x5555555555555555L, keep[48][0]);
+  }
+
+  private static Strategy<BlockState> blockStrategy;
+  private static Strategy<Holder<Biome>> biomeStrategy;
+  private static Holder<Biome> dummyBiome;
+
+  @BeforeAll
+  static void initRegistries() {
+    SharedConstants.tryDetectVersion();
+    Bootstrap.bootStrap();
+    blockStrategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+    dummyBiome = Holder.direct(null);
+    List<Holder<Biome>> biomes = List.of(dummyBiome);
+    biomeStrategy = Strategy.createForBiomes(new IdMap<>() {
+      @Override
+      public int getId(Holder<Biome> value) {
+        return value == dummyBiome ? 0 : -1;
+      }
+
+      @Override
+      public Holder<Biome> byId(int index) {
+        return index == 0 ? dummyBiome : null;
+      }
+
+      @Override
+      public int size() {
+        return 1;
+      }
+
+      @Override
+      public Iterator<Holder<Biome>> iterator() {
+        return biomes.iterator();
+      }
+    });
+  }
+
+  private static LevelChunkSection makeSection(BlockState fill) {
+    return new LevelChunkSection(
+      new PalettedContainer<>(fill, blockStrategy),
+      new PalettedContainer<>(dummyBiome, biomeStrategy));
+  }
+
+  @Test
+  void sectionCompactorShrinksBitWidthAndPlacesDominantStateAtZero() {
+    LevelChunkSection section = makeSection(Blocks.STONE.defaultBlockState());
+    // Force a 5-bit palette (>16 distinct block states) in a section that is mostly STONE.
+    Block[] extras = {
+      Blocks.GRANITE, Blocks.DIORITE, Blocks.ANDESITE, Blocks.TUFF, Blocks.GRAVEL,
+      Blocks.COAL_ORE, Blocks.IRON_ORE, Blocks.COPPER_ORE, Blocks.GOLD_ORE, Blocks.REDSTONE_ORE,
+      Blocks.LAPIS_ORE, Blocks.DIAMOND_ORE, Blocks.EMERALD_ORE, Blocks.CALCITE, Blocks.DRIPSTONE_BLOCK,
+      Blocks.BASALT, Blocks.BLACKSTONE
+    };
+    for (int i = 0; i < extras.length; i++) {
+      section.setBlockState(i & 15, 0, i >> 4, extras[i].defaultBlockState(), false);
+    }
+    section.setBlockState(8, 15, 8, Blocks.AIR.defaultBlockState(), false);
+    assertEquals(5, section.getStates().bitsPerEntry());
+
+    // Run ChunkShell: deep blocks at y=0 are culled to STONE, shrinking palette back to 4-bit with STONE at ID 0.
+    var env = new ChunkShell.Env(0, 63, Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState(), blockStrategy);
+    LevelChunkSection[] secs = new LevelChunkSection[] {section};
+    ChunkShell.apply(env, secs, new DataLayer[3], new DataLayer[3],
+      new ChunkShell.NeighborBorders(15, new byte[] {0}, new byte[] {0}, new long[1][][]),
+      ChunkShell.Options.DEFAULT, null);
+
+    assertEquals(4, secs[0].getStates().bitsPerEntry());
+    assertEquals(Blocks.STONE.defaultBlockState(), secs[0].getStates().data.palette().valueFor(0));
+    assertEquals(Blocks.AIR.defaultBlockState(), secs[0].getBlockState(8, 15, 8));
+  }
+
+  @Test
+  void zeroCulledLightClearsInteriorWithoutMutatingSourceAndCollapsesAllZeroLayer() {
+    DataLayer src = new DataLayer();
+    src.set(4, 4, 4, 12); // buried interior
+    long[][] keep = new long[16][4]; // all culled (0L)
+
+    DataLayer out = SectionCompactor.zeroCulledLight(src, keep, 0);
+    // Original layer must remain untouched (copy-on-write safety).
+    assertEquals(12, src.get(4, 4, 4));
+    // All-zero result must collapse to an empty DataLayer so writeLight omits the 2048-byte array.
+    assertTrue(out.isEmpty());
+
+    // Now keep (8, 8, 8) exposed with light=10 while (4, 4, 4) stays culled.
+    src.set(8, 8, 8, 10);
+    setBit(keep, 8, 8, 8);
+    DataLayer partial = SectionCompactor.zeroCulledLight(src, keep, 0);
+    assertFalse(partial.isEmpty());
+    assertEquals(0, partial.get(4, 4, 4));
+    assertEquals(10, partial.get(8, 8, 8));
+  }
+
+  @Test
+  void standaloneChunkMaskCollapsesFullyMaskedSectionToSingleValue() {
+    LevelChunkSection section = makeSection(Blocks.STONE.defaultBlockState());
+    section.setBlockState(3, 5, 7, Blocks.DIAMOND_ORE.defaultBlockState(), false);
+    section.setBlockState(8, 8, 8, Blocks.IRON_ORE.defaultBlockState(), false);
+
+    ChunkMask mask = new ChunkMask(Set.of(), Set.of(Blocks.DIAMOND_ORE, Blocks.IRON_ORE), 4,
+      Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState());
+    LevelChunkSection[] secs = new LevelChunkSection[] {section};
+    mask.apply(0, blockStrategy, secs);
+
+    assertEquals(1, secs[0].getStates().data.palette().getSize());
+    assertEquals(0, secs[0].getStates().bitsPerEntry());
+    assertEquals(Blocks.STONE.defaultBlockState(), secs[0].getBlockState(3, 5, 7));
+  }
+
+  @Test
+  void fusedShellAndMaskReplacesExposedOresAndBelowZeroStoneSection() {
+    LevelChunkSection belowZero = makeSection(Blocks.STONE.defaultBlockState());
+    LevelChunkSection mixed = makeSection(Blocks.STONE.defaultBlockState());
+    mixed.setBlockState(8, 8, 8, Blocks.AIR.defaultBlockState(), false);
+    mixed.setBlockState(9, 8, 8, Blocks.DIAMOND_ORE.defaultBlockState(), false); // exposed ore
+    mixed.setBlockState(7, 8, 8, Blocks.CHEST.defaultBlockState(), false); // exposed custom hidden block
+
+    var env = new ChunkShell.Env(-1, 63, Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState(), blockStrategy);
+    ChunkMask mask = new ChunkMask(Set.of(), Set.of(Blocks.DIAMOND_ORE, Blocks.CHEST, Blocks.STONE), 4,
+      Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState());
+    LevelChunkSection[] secs = new LevelChunkSection[] {belowZero, mixed};
+    ChunkShell.apply(env, secs, new DataLayer[4], new DataLayer[4],
+      new ChunkShell.NeighborBorders(15, new byte[] {0, 0}, new byte[] {0, 0}, new long[2][][]),
+      ChunkShell.Options.DEFAULT, mask);
+
+    // Below-zero all-STONE section must collapse to DEEPSLATE, not be skipped as uniform.
+    assertEquals(Blocks.DEEPSLATE.defaultBlockState(), secs[0].getBlockState(0, 0, 0));
+    assertEquals(1, secs[0].getStates().data.palette().getSize());
+    // Exposed ore and chest in mixed section must be masked to STONE while AIR stays AIR.
+    assertEquals(Blocks.AIR.defaultBlockState(), secs[1].getBlockState(8, 8, 8));
+    assertEquals(Blocks.STONE.defaultBlockState(), secs[1].getBlockState(9, 8, 8));
+    assertEquals(Blocks.STONE.defaultBlockState(), secs[1].getBlockState(7, 8, 8));
+  }
+
+  @Test
+  void nonStoneSectionReusesExistingSafeOccluderWithoutInjectingStone() {
+    LevelChunkSection desert = makeSection(Blocks.SANDSTONE.defaultBlockState());
+    for (int z = 0; z < 16; z++) {
+      for (int x = 0; x < 16; x++) {
+        desert.setBlockState(x, 15, z, Blocks.AIR.defaultBlockState(), false);
+        desert.setBlockState(x, 14, z, Blocks.SAND.defaultBlockState(), false);
+        desert.setBlockState(x, 13, z, Blocks.SAND.defaultBlockState(), false);
+      }
+    }
+    var env = new ChunkShell.Env(4, 63, Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState(), blockStrategy);
+    LevelChunkSection[] secs = new LevelChunkSection[] {desert};
+    ChunkShell.apply(env, secs, new DataLayer[3], new DataLayer[3],
+      new ChunkShell.NeighborBorders(15, new byte[] {0}, new byte[] {0}, new long[1][][]),
+      ChunkShell.Options.DEFAULT);
+
+    // Exposed SAND at y=14 and AIR at y=15 must stay intact; STONE must never be injected into palette.
+    assertEquals(Blocks.AIR.defaultBlockState(), secs[0].getBlockState(8, 15, 8));
+    assertEquals(Blocks.SAND.defaultBlockState(), secs[0].getBlockState(8, 14, 8));
+    // Inner SAND at y=13 (depth 2) and buried voxels must normalize/cull to SANDSTONE (existing safe occluder).
+    assertEquals(Blocks.SANDSTONE.defaultBlockState(), secs[0].getBlockState(8, 13, 8));
+    assertEquals(Blocks.SANDSTONE.defaultBlockState(), secs[0].getBlockState(8, 0, 8));
+    var pal = secs[0].getStates().data.palette();
+    for (int i = 0; i < pal.getSize(); i++) {
+      assertFalse(pal.valueFor(i).is(Blocks.STONE), "STONE must not be injected into non-stone section palette");
+    }
+  }
+
+  @Test
+  void subsurfaceInnerLayerNormalizesDirtWhilePreservingExposedSurface() {
+    LevelChunkSection hill = makeSection(Blocks.STONE.defaultBlockState());
+    for (int z = 0; z < 16; z++) {
+      for (int x = 0; x < 16; x++) {
+        hill.setBlockState(x, 15, z, Blocks.AIR.defaultBlockState(), false);
+        hill.setBlockState(x, 14, z, Blocks.GRASS_BLOCK.defaultBlockState(), false);
+        hill.setBlockState(x, 13, z, Blocks.DIRT.defaultBlockState(), false);
+        hill.setBlockState(x, 12, z, Blocks.DIRT.defaultBlockState(), false);
+      }
+    }
+    var env = new ChunkShell.Env(4, 63, Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState(), blockStrategy);
+    LevelChunkSection[] secs = new LevelChunkSection[] {hill};
+    ChunkShell.apply(env, secs, new DataLayer[3], new DataLayer[3],
+      new ChunkShell.NeighborBorders(15, new byte[] {0}, new byte[] {0}, new long[1][][]),
+      ChunkShell.Options.DEFAULT);
+
+    assertEquals(Blocks.AIR.defaultBlockState(), secs[0].getBlockState(8, 15, 8));
+    assertEquals(Blocks.GRASS_BLOCK.defaultBlockState(), secs[0].getBlockState(8, 14, 8));
+    // Depth-2 DIRT at y=13 is normalized to STONE; buried y=12 is culled to STONE.
+    assertEquals(Blocks.STONE.defaultBlockState(), secs[0].getBlockState(8, 13, 8));
+    assertEquals(Blocks.STONE.defaultBlockState(), secs[0].getBlockState(8, 12, 8));
+  }
+
+  @Test
+  void diskBorderCacheSharesExactSeamsAndSupportsInvalidation() {
+    var cache = new DiskBorderCache();
+    UUID worldId = UUID.randomUUID();
+
+    // Neighbor at (1, 0) has a single air opening at x=0, y=8, z=7 (touching (0, 0)'s x=15, y=8, z=7).
+    LevelChunkSection neighborSec = makeSection(Blocks.STONE.defaultBlockState());
+    neighborSec.setBlockState(0, 8, 7, Blocks.AIR.defaultBlockState(), false);
+    cache.putFromSections(worldId, 1, 0, new LevelChunkSection[] {neighborSec});
+
+    ChunkShell.NeighborBorders borders = cache.lookupBorders(worldId, 0, 0, 1);
+    assertTrue(borders != null);
+    assertEquals(ChunkShell.FACE_XP, borders.loadedMask());
+    assertEquals((byte) ChunkShell.FACE_XP, borders.openMask()[0]);
+    assertEquals((byte) 0, borders.allOpenMask()[0]);
+
+    // Apply shell to solid-mixed chunk at (0, 0): (15, 8, 7) is exposed to (1, 0)'s air and must be kept.
+    LevelChunkSection targetSec = makeSection(Blocks.STONE.defaultBlockState());
+    targetSec.setBlockState(15, 8, 7, Blocks.DIAMOND_ORE.defaultBlockState(), false);
+    targetSec.setBlockState(4, 8, 4, Blocks.DIAMOND_ORE.defaultBlockState(), false);
+    var env = new ChunkShell.Env(0, 63, Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState(), blockStrategy);
+    LevelChunkSection[] secs = new LevelChunkSection[] {targetSec};
+    ChunkShell.apply(env, secs, new DataLayer[3], new DataLayer[3], borders, ChunkShell.Options.DEFAULT);
+
+    assertEquals(Blocks.DIAMOND_ORE.defaultBlockState(), secs[0].getBlockState(15, 8, 7));
+    assertEquals(Blocks.STONE.defaultBlockState(), secs[0].getBlockState(4, 8, 4));
+
+    // After invalidation, lookup must return null (zero stale border retention).
+    cache.invalidate(worldId, 1, 0);
+    assertEquals(null, cache.lookupBorders(worldId, 0, 0, 1));
   }
 }

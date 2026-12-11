@@ -9,6 +9,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.GlobalPalette;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.Strategy;
 
 import java.util.Arrays;
 import java.util.HashSet;
@@ -18,7 +19,8 @@ import java.util.function.Predicate;
 
 final class ChunkMask {
 
-  private static final ThreadLocal<int[]> INDICES = ThreadLocal.withInitial(() -> new int[4096]);
+  private static final ThreadLocal<SectionCompactor.Buffers> BUFFERS =
+    ThreadLocal.withInitial(SectionCompactor.Buffers::new);
 
   private final Set<Block> hidden;
   private final Set<Block> hiddenBelowLimit;
@@ -52,6 +54,14 @@ final class ChunkMask {
     }
   }
 
+  ChunkMask(Set<Block> hidden, Set<Block> hiddenBelowLimit, int nativeMaxSection, BlockState upper, BlockState lower) {
+    this.hidden = hidden;
+    this.hiddenBelowLimit = hiddenBelowLimit;
+    this.nativeMaxSection = nativeMaxSection;
+    this.upper = upper;
+    this.lower = lower;
+  }
+
   private static BlockState replacement(Set<Block> hidden, Block preferred, Block second, Block third) {
     for (Block block : List.of(preferred, second, third, Blocks.BEDROCK, Blocks.GRANITE)) {
       if (!hidden.contains(block)) {
@@ -61,11 +71,19 @@ final class ChunkMask {
     throw new IllegalArgumentException("No safe replacement for ExtendedHorizons Anti-Xray");
   }
 
+  BlockState upper() {
+    return this.upper;
+  }
+
+  BlockState lower() {
+    return this.lower;
+  }
+
   boolean empty() {
     return this.hiddenBelowLimit.isEmpty();
   }
 
-  private Set<Block> targets(int sectionY) {
+  Set<Block> targets(int sectionY) {
     return sectionY < this.nativeMaxSection ? this.hiddenBelowLimit : this.hidden;
   }
 
@@ -74,61 +92,86 @@ final class ChunkMask {
   }
 
   void apply(ServerLevel level, LevelChunkSection[] sections) {
+    this.apply(level.getMinSectionY(), level.palettedContainerFactory().blockStatesStrategy(), sections);
+  }
+
+  void apply(int minSectionY, Strategy<BlockState> blockStrategy, LevelChunkSection[] sections) {
+    SectionCompactor.Buffers buffers = BUFFERS.get();
     for (int index = 0; index < sections.length; index++) {
       LevelChunkSection section = sections[index];
-      int sectionY = index + level.getMinSectionY();
+      int sectionY = index + minSectionY;
       Set<Block> targets = this.targets(sectionY);
       if (targets.isEmpty()) {
         continue;
       }
       BlockState host = sectionY < 0 ? this.lower : this.upper;
-      Predicate<BlockState> replace = state -> state != host && targets.contains(state.getBlock());
-      if (!section.maybeHas(replace)) {
-        continue;
-      }
-      var masked = new LevelChunkSection(level.palettedContainerFactory().createForBlockStates(), section.getBiomes().copy());
-      if (!(section.getStates().data.palette() instanceof GlobalPalette<?>)) {
-        this.remap(section.getStates(), masked.getStates(), host, replace);
-        masked.recalcBlockCounts();
+      LevelChunkSection masked = maskSection(section, blockStrategy, host, targets, buffers);
+      if (masked != null) {
         sections[index] = masked;
-        continue;
       }
-      for (int y = 0; y < 16; y++) {
-        for (int z = 0; z < 16; z++) {
-          for (int x = 0; x < 16; x++) {
-            BlockState state = section.getBlockState(x, y, z);
-            masked.setBlockState(x, y, z, replace.test(state) ? host : state, false);
-          }
-        }
-      }
-      sections[index] = masked;
     }
   }
 
-  private void remap(PalettedContainer<BlockState> source, PalettedContainer<BlockState> target, BlockState host,
-    Predicate<BlockState> replace) {
-    var data = source.data;
-    var palette = data.palette();
-    int[] indices = INDICES.get();
-    data.storage().unpack(indices);
-    int[] remap = new int[palette.getSize()];
-    Arrays.fill(remap, -1);
-    int size = 0;
-    for (int id : indices) {
-      if (remap[id] == -1) {
-        BlockState state = palette.valueFor(id);
-        target.getAndSetUnchecked(size & 15, size >> 8, (size >> 4) & 15, replace.test(state) ? host : state);
-        remap[id] = size++;
+  static LevelChunkSection maskSection(LevelChunkSection section, Strategy<BlockState> blockStrategy,
+    BlockState host, Set<Block> targets, SectionCompactor.Buffers buffers) {
+    Predicate<BlockState> replace = state -> state != host && targets.contains(state.getBlock());
+    if (!section.maybeHas(replace)) {
+      return null;
+    }
+    var origData = section.getStates().data;
+    var origPal = origData.palette();
+    if (!(origPal instanceof GlobalPalette<?>)) {
+      int sz = origPal.getSize();
+      int[] buf = buffers.unpackBuf;
+      origData.storage().unpack(buf);
+      int[] counts = buffers.ensureCounts(sz + 1);
+      Arrays.fill(counts, 0, sz + 1, 0);
+
+      boolean[] isMasked = new boolean[sz];
+      int origHostId = -1;
+      int fallbackHostId = -1;
+      for (int i = 0; i < sz; i++) {
+        BlockState state = origPal.valueFor(i);
+        if (state == host) {
+          origHostId = i;
+        } else if (replace.test(state)) {
+          isMasked[i] = true;
+        } else if (fallbackHostId < 0 && ChunkShell.isSafeFill(state)) {
+          fallbackHostId = i;
+        }
+      }
+      BlockState resolvedHost = host;
+      if (origHostId < 0 && fallbackHostId >= 0) {
+        origHostId = fallbackHostId;
+        resolvedHost = origPal.valueFor(fallbackHostId);
+      }
+
+      for (int idx = 0; idx < 4096; idx++) {
+        int oid = buf[idx];
+        if (oid == origHostId || isMasked[oid]) {
+          buf[idx] = sz;
+          counts[sz]++;
+        } else {
+          counts[oid]++;
+        }
+      }
+
+      PalettedContainer<BlockState> compacted = SectionCompactor.buildCompacted(
+        blockStrategy, origPal, sz, resolvedHost, buf, counts, buffers);
+      SectionCompactor.replaceStatesInPlace(section, compacted);
+      return section;
+    }
+
+    var masked = new LevelChunkSection(
+      new PalettedContainer<>(Blocks.AIR.defaultBlockState(), blockStrategy), section.getBiomes().copy());
+    for (int y = 0; y < 16; y++) {
+      for (int z = 0; z < 16; z++) {
+        for (int x = 0; x < 16; x++) {
+          BlockState state = section.getBlockState(x, y, z);
+          masked.setBlockState(x, y, z, replace.test(state) ? host : state, false);
+        }
       }
     }
-    var storage = target.data.storage();
-    for (int id = 0; id < remap.length; id++) {
-      if (remap[id] >= 0) {
-        remap[id] = storage.get(remap[id]);
-      }
-    }
-    for (int index = 0; index < indices.length; index++) {
-      storage.set(index, remap[indices[index]]);
-    }
+    return masked;
   }
 }

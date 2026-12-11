@@ -1,24 +1,22 @@
 package me.mapacheee.extendedhorizons.chunk;
 
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
-import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.BitStorage;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.GlobalPalette;
-import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
-import net.minecraft.world.level.chunk.PalettedContainerRO;
+import net.minecraft.world.level.chunk.Strategy;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 
@@ -33,11 +31,16 @@ import java.util.Set;
  * floating islands, sealed underground rooms, narrow shafts, and transparent structures with
  * zero persistent memory, zero precomputation, and zero block-change listeners.
  *
- * <p>Open (non-occluding) voxels are extracted directly from {@link BitStorage#unpack(int[])}
- * via a palette lookup table into 256-bit ({@code long[4]}) per-Y-layer bitboards, dilated
- * inward by {@code K} layers ({@code K=1..3}, default adaptive {@code K=2} above {@code Y=0}
- * and {@code K=1} below {@code Y=0}), and written back directly through {@link BitStorage}
- * with optional inner-layer ore/noise normalization.
+ * <p>Pipeline:
+ * <ol>
+ *   <li>Classify sections and collapse completely buried solid sections to single-value palettes.</li>
+ *   <li>Extract open (non-occluding) voxels into 256-bit ({@code long[4]}) per-Y bitboards and
+ *       dilate inward by {@code K} layers (adaptive {@code K=2} above {@code Y=0}, {@code K=1} below).</li>
+ *   <li>Single-pass rewrite combining thick-shell culling, inner-layer noise/ore normalization,
+ *       optional {@link ChunkMask} Anti-Xray replacement, and frequency-sorted palette compaction
+ *       via {@link SectionCompactor}.</li>
+ *   <li>Strip light on buried solid sections and zero out interior {@code ~keep} light nibbles.</li>
+ * </ol>
  */
 final class ChunkShell {
 
@@ -53,21 +56,22 @@ final class ChunkShell {
   static final byte KIND_ALL_SOLID_UNIFORM = 2;
   static final byte KIND_MIXED = 3;
 
-  private static final int FACE_XM = 1;
-  private static final int FACE_XP = 2;
-  private static final int FACE_ZM = 4;
-  private static final int FACE_ZP = 8;
+  static final int FACE_XM = 1;
+  static final int FACE_XP = 2;
+  static final int FACE_ZM = 4;
+  static final int FACE_ZP = 8;
 
   private static final byte FLAG_INIT = 1;
   private static final byte FLAG_OCCLUDER = 2;
   private static final byte FLAG_INNER_NORM = 4;
+  private static final byte FLAG_SAFE_FILL = 8;
 
   private static volatile Set<Block> innerNormalizable;
 
   private static Set<Block> innerNormalizableBlocks() {
     Set<Block> blocks = innerNormalizable;
     if (blocks == null) {
-      ReferenceOpenHashSet<Block> resolved = new ReferenceOpenHashSet<>(24);
+      ReferenceOpenHashSet<Block> resolved = new ReferenceOpenHashSet<>(32);
       resolved.add(Blocks.COAL_ORE);
       resolved.add(Blocks.DEEPSLATE_COAL_ORE);
       resolved.add(Blocks.IRON_ORE);
@@ -92,6 +96,22 @@ final class ChunkShell {
       resolved.add(Blocks.ANDESITE);
       resolved.add(Blocks.TUFF);
       resolved.add(Blocks.GRAVEL);
+      resolved.add(Blocks.CALCITE);
+      resolved.add(Blocks.DRIPSTONE_BLOCK);
+      resolved.add(Blocks.SMOOTH_BASALT);
+      resolved.add(Blocks.BASALT);
+      resolved.add(Blocks.BLACKSTONE);
+      resolved.add(Blocks.SOUL_SOIL);
+      resolved.add(Blocks.DIRT);
+      resolved.add(Blocks.COARSE_DIRT);
+      resolved.add(Blocks.SAND);
+      resolved.add(Blocks.RED_SAND);
+      resolved.add(Blocks.SANDSTONE);
+      resolved.add(Blocks.RED_SANDSTONE);
+      resolved.add(Blocks.CLAY);
+      resolved.add(Blocks.SNOW_BLOCK);
+      resolved.add(Blocks.PACKED_ICE);
+      resolved.add(Blocks.TERRACOTTA);
       resolved.trim();
       innerNormalizable = resolved;
       blocks = resolved;
@@ -128,6 +148,7 @@ final class ChunkShell {
   private static volatile byte[] stateFlagsCache;
   private static volatile Set<BlockEntityType<?>> nonRenderedEntities;
   private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+  private static final ThreadLocal<boolean[]> BORDER_LUT_OPEN = ThreadLocal.withInitial(() -> new boolean[257]);
 
   private ChunkShell() {
   }
@@ -136,11 +157,24 @@ final class ChunkShell {
     static final Options DEFAULT = new Options(2, true, true);
   }
 
+  record Env(int minSectionY, int seaLevel, BlockState upperFiller, BlockState lowerFiller,
+    Strategy<BlockState> blockStrategy) {
+    static Env of(ServerLevel level) {
+      BlockState upper = ChunkShell.upperFiller(level);
+      return new Env(level.getMinSectionY(), level.getSeaLevel(), upper, ChunkShell.lowerFiller(level, upper),
+        level.palettedContainerFactory().blockStatesStrategy());
+    }
+  }
+
   record NeighborBorders(int loadedMask, byte[] openMask, byte[] allOpenMask, long[][][] mixedFaces) {
   }
 
-  private record ApplyCtx(ServerLevel level, LevelChunkSection[] sections, byte[] kind, boolean[] needWork,
-    boolean[] fullyUnified, NeighborBorders borders, Options opts, int activeSecs, int minSectionY,
+  private record SectionPass(int by, BlockState fill, int origFillId, int origSize,
+    boolean[] lutNorm, boolean[] lutMask) {
+  }
+
+  private record ApplyCtx(Strategy<BlockState> blockStrategy, LevelChunkSection[] sections, byte[] kind, boolean[] needWork,
+    boolean[] fullyUnified, NeighborBorders borders, Options opts, ChunkMask mask, int activeSecs, int minSectionY,
     int seamGuardMinSection, BlockState upperFiller, BlockState lowerFiller, Scratch scratch) {
   }
 
@@ -178,10 +212,10 @@ final class ChunkShell {
     if (sectionCount <= 0) {
       return null;
     }
-    LevelChunk xm = loadedOwnedNeighbor(world, level, cx - 1, cz);
-    LevelChunk xp = loadedOwnedNeighbor(world, level, cx + 1, cz);
-    LevelChunk zm = loadedOwnedNeighbor(world, level, cx, cz - 1);
-    LevelChunk zp = loadedOwnedNeighbor(world, level, cx, cz + 1);
+    ChunkAccess xm = loadedOwnedNeighbor(world, level, cx - 1, cz);
+    ChunkAccess xp = loadedOwnedNeighbor(world, level, cx + 1, cz);
+    ChunkAccess zm = loadedOwnedNeighbor(world, level, cx, cz - 1);
+    ChunkAccess zp = loadedOwnedNeighbor(world, level, cx, cz + 1);
     int loadedMask = (xm != null ? FACE_XM : 0)
       | (xp != null ? FACE_XP : 0)
       | (zm != null ? FACE_ZM : 0)
@@ -192,35 +226,34 @@ final class ChunkShell {
     var target = new NeighborBorders(loadedMask, new byte[sectionCount], new byte[sectionCount], new long[sectionCount][][]);
     BlockState upperFiller = upperFiller(level);
     BlockState lowerFiller = lowerFiller(level, upperFiller);
-    Scratch scratch = SCRATCH.get();
     if (xm != null) {
-      sampleNeighborFace(xm.getSections(), FACE_XM, target, upperFiller, lowerFiller, scratch);
+      sampleNeighborFace(xm.getSections(), FACE_XM, target, upperFiller, lowerFiller);
     }
     if (xp != null) {
-      sampleNeighborFace(xp.getSections(), FACE_XP, target, upperFiller, lowerFiller, scratch);
+      sampleNeighborFace(xp.getSections(), FACE_XP, target, upperFiller, lowerFiller);
     }
     if (zm != null) {
-      sampleNeighborFace(zm.getSections(), FACE_ZM, target, upperFiller, lowerFiller, scratch);
+      sampleNeighborFace(zm.getSections(), FACE_ZM, target, upperFiller, lowerFiller);
     }
     if (zp != null) {
-      sampleNeighborFace(zp.getSections(), FACE_ZP, target, upperFiller, lowerFiller, scratch);
+      sampleNeighborFace(zp.getSections(), FACE_ZP, target, upperFiller, lowerFiller);
     }
     return target;
   }
 
-  private static LevelChunk loadedOwnedNeighbor(World world, ServerLevel level, int nx, int nz) {
+  private static ChunkAccess loadedOwnedNeighbor(World world, ServerLevel level, int nx, int nz) {
     if (!Bukkit.isOwnedByCurrentRegion(world, nx, nz)) {
       return null;
     }
-    return level.getChunkSource().getChunkAtIfLoadedImmediately(nx, nz);
+    return ChunkSource.getLoadedLightChunk(level, nx, nz);
   }
 
   private static void sampleNeighborFace(LevelChunkSection[] sections, int faceBit, NeighborBorders target,
-    BlockState upperFiller, BlockState lowerFiller, Scratch scratch) {
+    BlockState upperFiller, BlockState lowerFiller) {
     int limit = Math.min(sections.length, target.openMask().length);
     for (int s = 0; s < limit; s++) {
       LevelChunkSection sec = sections[s];
-      byte k = classifySection(sec, upperFiller, lowerFiller);
+      byte k = classifySection(sec, upperFiller);
       if (k == KIND_ALL_OPEN) {
         target.openMask()[s] |= (byte) faceBit;
         target.allOpenMask()[s] |= (byte) faceBit;
@@ -231,44 +264,77 @@ final class ChunkShell {
           face = new long[16][4];
           target.mixedFaces()[s] = face;
         }
-        extractBorderFace(sec, faceBit, face, scratch);
+        extractBorderFace(sec, faceBit, face);
       }
     }
   }
 
   static Result apply(ServerLevel level, LevelChunkSection[] sections, DataLayer[] skyLight,
     DataLayer[] blockLight, NeighborBorders borders, Options options) {
+    return apply(level, sections, skyLight, blockLight, borders, options, null);
+  }
+
+  static Result apply(ServerLevel level, LevelChunkSection[] sections, DataLayer[] skyLight,
+    DataLayer[] blockLight, NeighborBorders borders, Options options, ChunkMask mask) {
     if (!supported(level) || sections.length == 0) {
+      return Result.NONE;
+    }
+    return apply(Env.of(level), sections, skyLight, blockLight, borders, options, mask);
+  }
+
+  static Result apply(Env env, LevelChunkSection[] sections, DataLayer[] skyLight,
+    DataLayer[] blockLight, NeighborBorders borders, Options options) {
+    return apply(env, sections, skyLight, blockLight, borders, options, null);
+  }
+
+  static Result apply(Env env, LevelChunkSection[] sections, DataLayer[] skyLight,
+    DataLayer[] blockLight, NeighborBorders borders, Options options, ChunkMask mask) {
+    if (env == null || sections.length == 0) {
       return Result.NONE;
     }
     Options opts = options != null ? options : Options.DEFAULT;
     int scCount = sections.length;
-    int minSectionY = level.getMinSectionY();
+    int minSectionY = env.minSectionY();
     int minY = minSectionY * 16;
-    BlockState upperFiller = upperFiller(level);
-    BlockState lowerFiller = lowerFiller(level, upperFiller);
+    BlockState upperFiller = mask != null ? mask.upper() : env.upperFiller();
+    BlockState lowerFiller = mask != null ? mask.lower() : env.lowerFiller();
+    Scratch scratch = SCRATCH.get();
 
     byte[] kind = new byte[scCount];
     for (int s = 0; s < scCount; s++) {
-      kind[s] = classifySection(sections[s], upperFiller, lowerFiller);
+      BlockState fill = (minSectionY + s) < 0 ? lowerFiller : upperFiller;
+      kind[s] = classifySection(sections[s], fill);
     }
 
     int activeSecs = scCount;
     while (activeSecs > 0 && kind[activeSecs - 1] == KIND_ALL_OPEN) {
       activeSecs--;
     }
+    boolean modified = maskOpenTailSections(env, sections, activeSecs, mask, scratch);
     if (activeSecs == 0) {
-      return Result.NONE;
+      return modified ? new Result(null, minY, 0, true, Integer.MAX_VALUE) : Result.NONE;
     }
 
-    int seamGuardMinSection = (level.getSeaLevel() - 16) >> 4;
+    int seamGuardMinSection = (env.seaLevel() - 16) >> 4;
     boolean[] needWork = new boolean[activeSecs];
     boolean[] fullyUnified = new boolean[scCount];
-    boolean modified = false;
 
     for (int s = 0; s < activeSecs; s++) {
       byte k = kind[s];
+      int sectionY = minSectionY + s;
+      BlockState fill = sectionY < 0 ? lowerFiller : upperFiller;
       if (k == KIND_ALL_OPEN) {
+        if (mask != null) {
+          Set<Block> targets = mask.targets(sectionY);
+          if (!targets.isEmpty()) {
+            LevelChunkSection masked = ChunkMask.maskSection(
+              sections[s], env.blockStrategy(), fill, targets, scratch.compactor);
+            if (masked != null) {
+              sections[s] = masked;
+              modified = true;
+            }
+          }
+        }
         continue;
       }
       if (k == KIND_ALL_SOLID_UNIFORM) {
@@ -276,10 +342,9 @@ final class ChunkShell {
         continue;
       }
       if (k == KIND_ALL_SOLID_MIXED) {
-        boolean nbOpen = hasOpenNeighbor(kind, s, activeSecs, borders, minSectionY + s, seamGuardMinSection);
+        boolean nbOpen = hasOpenNeighbor(kind, s, activeSecs, borders, sectionY, seamGuardMinSection);
         if (!nbOpen) {
-          BlockState fill = (minSectionY + s) < 0 ? lowerFiller : upperFiller;
-          sections[s] = singleValueSection(level, sections[s], fill);
+          collapseToSingleValue(env.blockStrategy(), sections[s], fill);
           fullyUnified[s] = true;
           modified = true;
           continue;
@@ -289,13 +354,12 @@ final class ChunkShell {
     }
 
     int height = activeSecs * 16;
-    Scratch scratch = SCRATCH.get();
     scratch.ensureCapacity(height);
     long[][] cur = scratch.cur;
     long[][] nxt = scratch.nxt;
     long[][] surf1 = scratch.surf1;
 
-    var ctx = new ApplyCtx(level, sections, kind, needWork, fullyUnified, borders, opts,
+    var ctx = new ApplyCtx(env.blockStrategy(), sections, kind, needWork, fullyUnified, borders, opts, mask,
       activeSecs, minSectionY, seamGuardMinSection, upperFiller, lowerFiller, scratch);
     if (extractOpenBitboards(ctx, cur)) {
       dilateNeeded(cur, nxt, needWork, activeSecs, height);
@@ -325,16 +389,38 @@ final class ChunkShell {
 
       applyMissingBorderGuard(ctx, keep, surf1);
       modified |= rewriteSections(ctx, keep, surf1);
-      stripBuriedLight(skyLight, blockLight, fullyUnified, activeSecs);
+      stripAndDenoiseLight(skyLight, blockLight, kind, needWork, fullyUnified, keep, activeSecs);
       return new Result(keep, minY, height, modified, minY + height - 1);
     }
 
-    stripBuriedLight(skyLight, blockLight, fullyUnified, activeSecs);
+    stripAndDenoiseLight(skyLight, blockLight, kind, needWork, fullyUnified, null, activeSecs);
     if (!modified) {
       return new Result(null, minY, height, false, minY + height - 1);
     }
     fillSkippedSections(nxt, kind, needWork, activeSecs);
     return new Result(nxt, minY, height, true, minY + height - 1);
+  }
+
+  private static boolean maskOpenTailSections(Env env, LevelChunkSection[] sections, int activeSecs,
+    ChunkMask mask, Scratch scratch) {
+    if (mask == null) {
+      return false;
+    }
+    boolean modified = false;
+    for (int s = activeSecs; s < sections.length; s++) {
+      int sectionY = env.minSectionY() + s;
+      Set<Block> targets = mask.targets(sectionY);
+      if (targets.isEmpty()) {
+        continue;
+      }
+      BlockState fill = sectionY < 0 ? mask.lower() : mask.upper();
+      LevelChunkSection masked = ChunkMask.maskSection(sections[s], env.blockStrategy(), fill, targets, scratch.compactor);
+      if (masked != null) {
+        sections[s] = masked;
+        modified = true;
+      }
+    }
+    return modified;
   }
 
   private static boolean hasOpenNeighbor(byte[] kind, int s, int activeSecs, NeighborBorders borders,
@@ -414,7 +500,6 @@ final class ChunkShell {
         }
       }
     }
-
   }
 
   private static void applyMissingBorderGuard(ApplyCtx ctx, long[][] keep, long[][] surf1) {
@@ -487,7 +572,7 @@ final class ChunkShell {
       for (int i = 0; i < sz; i++) {
         lutOpen[i] = (stateFlags(palette.valueFor(i)) & FLAG_OCCLUDER) == 0;
       }
-      int[] buf = scratch.unpackBuf;
+      int[] buf = scratch.compactor.unpackBuf;
       data.storage().unpack(buf);
       int idx = 0;
       for (int y = 0; y < 16; y++) {
@@ -526,7 +611,16 @@ final class ChunkShell {
     }
   }
 
-  private static void extractBorderFace(LevelChunkSection ns, int faceBit, long[][] dst, Scratch scratch) {
+  static boolean[] ensureBorderLutOpen(int size) {
+    boolean[] lut = BORDER_LUT_OPEN.get();
+    if (lut.length < size) {
+      lut = new boolean[size];
+      BORDER_LUT_OPEN.set(lut);
+    }
+    return lut;
+  }
+
+  private static void extractBorderFace(LevelChunkSection ns, int faceBit, long[][] dst) {
     PalettedContainer.Data<BlockState> data = ns.getStates().data;
     Palette<BlockState> palette = data.palette();
     BitStorage st = data.storage();
@@ -534,7 +628,7 @@ final class ChunkShell {
     boolean[] lutOpen = null;
     if (useLut) {
       int sz = palette.getSize();
-      lutOpen = scratch.ensureLutOpen(sz);
+      lutOpen = ensureBorderLutOpen(sz);
       for (int i = 0; i < sz; i++) {
         lutOpen[i] = (stateFlags(palette.valueFor(i)) & FLAG_OCCLUDER) == 0;
       }
@@ -608,7 +702,7 @@ final class ChunkShell {
       BlockState fill = sectionY < 0 ? ctx.lowerFiller() : ctx.upperFiller();
       LevelChunkSection orig = ctx.sections()[s];
       if (keptBits == 0) {
-        ctx.sections()[s] = singleValueSection(ctx.level(), orig, fill);
+        collapseToSingleValue(ctx.blockStrategy(), orig, fill);
         ctx.fullyUnified()[s] = true;
         modified = true;
         continue;
@@ -625,37 +719,244 @@ final class ChunkShell {
   private static boolean rewriteOneSection(ApplyCtx ctx, int s, long[][] keep, long[][] surf1,
     int keptBits, BlockState fill, boolean doNorm) {
     int by = s << 4;
+    int sectionY = ctx.minSectionY() + s;
     LevelChunkSection orig = ctx.sections()[s];
+    Set<Block> maskTargets = ctx.mask() != null ? ctx.mask().targets(sectionY) : Set.of();
     PalettedContainer.Data<BlockState> origData = orig.getStates().data;
     Palette<BlockState> origPal = origData.palette();
+
     if (!(origPal instanceof GlobalPalette<?>)) {
       int sz = origPal.getSize();
-      boolean[] lutNorm = ctx.scratch().ensureLutNorm(sz);
+      Scratch scratch = ctx.scratch();
+      boolean[] lutNorm = doNorm ? scratch.ensureLutNorm(sz) : null;
+      boolean[] lutMask = !maskTargets.isEmpty() ? scratch.ensureLutMask(sz) : null;
       boolean anyNorm = false;
-      if (doNorm) {
-        for (int i = 0; i < sz; i++) {
-          boolean n = (stateFlags(origPal.valueFor(i)) & FLAG_INNER_NORM) != 0;
-          lutNorm[i] = n;
-          anyNorm |= n;
+      boolean anyMask = false;
+      int origFillId = -1;
+      int fallbackFillId = -1;
+      for (int i = 0; i < sz; i++) {
+        BlockState st = origPal.valueFor(i);
+        byte flags = stateFlags(st);
+        if (st == fill) {
+          origFillId = i;
+        }
+        boolean masked = false;
+        if (lutMask != null) {
+          masked = st != fill && maskTargets.contains(st.getBlock());
+          lutMask[i] = masked;
+          anyMask |= masked;
+        }
+        if (fallbackFillId < 0 && (flags & FLAG_SAFE_FILL) != 0 && !masked) {
+          fallbackFillId = i;
+        }
+        if (lutNorm != null) {
+          boolean norm = (flags & FLAG_INNER_NORM) != 0;
+          lutNorm[i] = norm;
+          anyNorm |= norm;
         }
       }
-      if (keptBits == 4096 && !anyNorm) {
+      if (keptBits == 4096 && !anyNorm && !anyMask) {
         return false;
       }
-      long[][] normMask = anyNorm ? surf1 : null;
-      if (keptBits < 1536) {
-        ctx.sections()[s] = rebuildSparseSection(ctx, orig, keep, normMask, by, fill, lutNorm);
+      if (origFillId < 0 && fallbackFillId >= 0 && keptBits < 4096) {
+        origFillId = fallbackFillId;
+        fill = origPal.valueFor(fallbackFillId);
+        if (lutNorm != null) {
+          lutNorm[origFillId] = false;
+        }
+      }
+      var pass = new SectionPass(by, fill, origFillId, sz, anyNorm ? lutNorm : null, anyMask ? lutMask : null);
+      if (keptBits <= SectionCompactor.SPARSE_THRESHOLD) {
+        rebuildSparseCompactedSection(ctx, orig, keep, anyNorm ? surf1 : null, pass);
+      } else if (!anyMask) {
+        mutateDenseInPlace(ctx, orig, keep, anyNorm ? surf1 : null, pass);
       } else {
-        mutateDenseSectionInPlace(ctx, orig, keep, normMask, by, fill, lutNorm);
+        rebuildCompactedSection(ctx, orig, keep, anyNorm ? surf1 : null, pass);
+      }
+      if (orig.getStates().data.palette().getSize() == 1 && orig.getBlockState(0, 0, 0) == fill) {
+        ctx.fullyUnified()[s] = true;
       }
       return true;
     }
-    if (keptBits == 4096 && !doNorm) {
+
+    if (keptBits == 4096 && !doNorm && maskTargets.isEmpty()) {
       return false;
     }
+    return rewriteGlobalSection(orig, keep, doNorm ? surf1 : null, by, fill, maskTargets);
+  }
+
+  private static void rebuildSparseCompactedSection(ApplyCtx ctx, LevelChunkSection orig,
+    long[][] keep, long[][] surf1, SectionPass pass) {
+    SectionCompactor.Buffers comp = ctx.scratch().compactor;
+    PalettedContainer.Data<BlockState> origData = orig.getStates().data;
+    Palette<BlockState> origPal = origData.palette();
+    BitStorage origStorage = origData.storage();
+
+    int sz = pass.origSize();
+    int fillSlot = pass.origFillId() >= 0 ? pass.origFillId() : sz;
+    boolean[] lutNorm = pass.lutNorm();
+    boolean[] lutMask = pass.lutMask();
+    int[] counts = comp.ensureCounts(sz + 1);
+    Arrays.fill(counts, 0, sz + 1, 0);
+    int[] keptIdx = comp.keptIdx;
+    int[] keptSlot = comp.keptSlot;
+    int keptCount = 0;
+
+    for (int y = 0; y < 16; y++) {
+      long[] k = keep[pass.by() + y];
+      long[] s1 = surf1 != null ? surf1[pass.by() + y] : null;
+      int yOff = y << 8;
+      for (int w = 0; w < 4; w++) {
+        long kw = k[w];
+        if (kw == 0L) {
+          continue;
+        }
+        int zBase = w << 2;
+        long s1w = s1 != null ? s1[w] : -1L;
+        while (kw != 0L) {
+          int tz = Long.numberOfTrailingZeros(kw);
+          long bit = 1L << tz;
+          kw &= kw - 1;
+          int idx = yOff | ((zBase | (tz >>> 4)) << 4) | (tz & 15);
+          int oid = origStorage.get(idx);
+          if (oid == fillSlot
+            || (lutMask != null && lutMask[oid])
+            || (lutNorm != null && (s1w & bit) == 0L && lutNorm[oid])) {
+            continue;
+          }
+          keptIdx[keptCount] = idx;
+          keptSlot[keptCount] = oid;
+          keptCount++;
+          counts[oid]++;
+        }
+      }
+    }
+
+    PalettedContainer<BlockState> compacted = SectionCompactor.buildCompactedSparse(
+      ctx.blockStrategy(), origPal, sz, fillSlot, pass.fill(), keptCount, comp);
+    SectionCompactor.replaceStatesInPlace(orig, compacted);
+  }
+
+  private static void mutateDenseInPlace(ApplyCtx ctx, LevelChunkSection section,
+    long[][] keep, long[][] surf1, SectionPass pass) {
+    boolean[] lutNorm = pass.lutNorm();
+    PalettedContainer<BlockState> dstStates = section.getStates();
+    int fillId = pass.origFillId();
+    int[] preUnpack = null;
+    if (fillId < 0) {
+      if (lutNorm != null && surf1 != null) {
+        preUnpack = ctx.scratch().compactor.unpackBuf;
+        dstStates.data.storage().unpack(preUnpack);
+      }
+      fillId = dstStates.data.palette().idFor(pass.fill(), dstStates);
+    }
+    BitStorage storage = dstStates.data.storage();
+    for (int y = 0; y < 16; y++) {
+      long[] k = keep[pass.by() + y];
+      long[] s1 = surf1 != null ? surf1[pass.by() + y] : null;
+      int yOff = y << 8;
+      for (int w = 0; w < 4; w++) {
+        int zBase = w << 2;
+        long cull = ~k[w];
+        while (cull != 0L) {
+          int tz = Long.numberOfTrailingZeros(cull);
+          cull &= cull - 1;
+          storage.set(yOff | ((zBase | (tz >>> 4)) << 4) | (tz & 15), fillId);
+        }
+        if (lutNorm != null && s1 != null) {
+          long innerOnly = k[w] & ~s1[w];
+          while (innerOnly != 0L) {
+            int tz = Long.numberOfTrailingZeros(innerOnly);
+            innerOnly &= innerOnly - 1;
+            int idx = yOff | ((zBase | (tz >>> 4)) << 4) | (tz & 15);
+            int oid = preUnpack != null ? preUnpack[idx] : storage.get(idx);
+            if (lutNorm[oid]) {
+              storage.set(idx, fillId);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private static void rebuildCompactedSection(ApplyCtx ctx, LevelChunkSection orig,
+    long[][] keep, long[][] surf1, SectionPass pass) {
+    SectionCompactor.Buffers comp = ctx.scratch().compactor;
+    int[] buf = comp.unpackBuf;
+    PalettedContainer.Data<BlockState> origData = orig.getStates().data;
+    Palette<BlockState> origPal = origData.palette();
+    origData.storage().unpack(buf);
+
+    int sz = pass.origSize();
+    int fillSlot = pass.origFillId() >= 0 ? pass.origFillId() : sz;
+    boolean[] lutNorm = pass.lutNorm();
+    boolean[] lutMask = pass.lutMask();
+    int[] counts = comp.ensureCounts(sz + 1);
+    Arrays.fill(counts, 0, sz + 1, 0);
+
+    for (int y = 0; y < 16; y++) {
+      long[] k = keep[pass.by() + y];
+      long[] s1 = surf1 != null ? surf1[pass.by() + y] : null;
+      int yOff = y << 8;
+      for (int w = 0; w < 4; w++) {
+        long kw = k[w];
+        int zBase = w << 2;
+        if (kw == 0L) {
+          counts[fillSlot] += 64;
+          int base = yOff | (zBase << 4);
+          Arrays.fill(buf, base, base + 64, fillSlot);
+          continue;
+        }
+        long s1w = s1 != null ? s1[w] : -1L;
+        if (kw == -1L && s1w == -1L && lutMask == null) {
+          int base = yOff | (zBase << 4);
+          for (int i = base; i < base + 64; i++) {
+            counts[buf[i]]++;
+          }
+          continue;
+        }
+        for (int dz = 0; dz < 4; dz++) {
+          int rowShift = dz << 4;
+          int kRow = (int) (kw >>> rowShift) & 0xFFFF;
+          int base = yOff | ((zBase | dz) << 4);
+          if (kRow == 0) {
+            counts[fillSlot] += 16;
+            Arrays.fill(buf, base, base + 16, fillSlot);
+            continue;
+          }
+          int s1Row = s1 != null ? ((int) (s1w >>> rowShift) & 0xFFFF) : 0xFFFF;
+          for (int x = 0; x < 16; x++) {
+            int idx = base | x;
+            int bit = 1 << x;
+            if ((kRow & bit) == 0) {
+              buf[idx] = fillSlot;
+              counts[fillSlot]++;
+            } else {
+              int oid = buf[idx];
+              if ((lutMask != null && lutMask[oid])
+                || (lutNorm != null && (s1Row & bit) == 0 && lutNorm[oid])) {
+                buf[idx] = fillSlot;
+                counts[fillSlot]++;
+              } else {
+                counts[oid]++;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    PalettedContainer<BlockState> compacted = SectionCompactor.buildCompacted(
+      ctx.blockStrategy(), origPal, sz, pass.fill(), buf, counts, comp);
+    SectionCompactor.replaceStatesInPlace(orig, compacted);
+  }
+
+  private static boolean rewriteGlobalSection(LevelChunkSection orig, long[][] keep, long[][] surf1,
+    int by, BlockState fill, Set<Block> maskTargets) {
+    boolean changed = false;
     for (int y = 0; y < 16; y++) {
       long[] k = keep[by + y];
-      long[] s1 = doNorm ? surf1[by + y] : null;
+      long[] s1 = surf1 != null ? surf1[by + y] : null;
       for (int w = 0; w < 4; w++) {
         int zBase = w << 2;
         long cullBits = ~k[w];
@@ -663,8 +964,9 @@ final class ChunkShell {
           int tz = Long.numberOfTrailingZeros(cullBits);
           cullBits &= cullBits - 1;
           orig.setBlockState(tz & 15, y, zBase | (tz >>> 4), fill, false);
+          changed = true;
         }
-        if (doNorm) {
+        if (s1 != null) {
           long innerOnly = k[w] & ~s1[w];
           while (innerOnly != 0L) {
             int tz = Long.numberOfTrailingZeros(innerOnly);
@@ -673,116 +975,27 @@ final class ChunkShell {
             int z = zBase | (tz >>> 4);
             if ((stateFlags(orig.getBlockState(x, y, z)) & FLAG_INNER_NORM) != 0) {
               orig.setBlockState(x, y, z, fill, false);
+              changed = true;
+            }
+          }
+        }
+        if (!maskTargets.isEmpty()) {
+          long kept = k[w];
+          while (kept != 0L) {
+            int tz = Long.numberOfTrailingZeros(kept);
+            kept &= kept - 1;
+            int x = tz & 15;
+            int z = zBase | (tz >>> 4);
+            BlockState st = orig.getBlockState(x, y, z);
+            if (st != fill && maskTargets.contains(st.getBlock())) {
+              orig.setBlockState(x, y, z, fill, false);
+              changed = true;
             }
           }
         }
       }
     }
-    return true;
-  }
-
-  private static LevelChunkSection rebuildSparseSection(ApplyCtx ctx, LevelChunkSection orig,
-    long[][] keep, long[][] surf1, int by, BlockState fill, boolean[] lutNorm) {
-    PalettedContainer.Data<BlockState> origData = orig.getStates().data;
-    Palette<BlockState> origPal = origData.palette();
-    int sz = origPal.getSize();
-    PalettedContainer<BlockState> freshStates = new PalettedContainer<>(fill,
-      ctx.level().palettedContainerFactory().blockStatesStrategy());
-    int[] buf = ctx.scratch().unpackBuf;
-    origData.storage().unpack(buf);
-    int[] remap = ctx.scratch().ensureRemap(sz);
-    Arrays.fill(remap, 0, sz, -2);
-    for (int i = 0; i < sz; i++) {
-      if (origPal.valueFor(i) == fill) {
-        remap[i] = -1;
-      }
-    }
-    Palette<BlockState> curPal = freshStates.data.palette();
-    BitStorage curStorage = freshStates.data.storage();
-    for (int y = 0; y < 16; y++) {
-      long[] k = keep[by + y];
-      if ((k[0] | k[1] | k[2] | k[3]) == 0L) {
-        continue;
-      }
-      long[] s1 = surf1 != null ? surf1[by + y] : null;
-      int yOff = y << 8;
-      for (int w = 0; w < 4; w++) {
-        long bits = k[w];
-        if (bits == 0L) {
-          continue;
-        }
-        long s1w = s1 != null ? s1[w] : -1L;
-        int zBase = w << 2;
-        while (bits != 0L) {
-          int tz = Long.numberOfTrailingZeros(bits);
-          bits &= bits - 1;
-          int idx = yOff | ((zBase | (tz >>> 4)) << 4) | (tz & 15);
-          int oid = buf[idx];
-          if (s1 != null && ((s1w >>> tz) & 1L) == 0L && lutNorm[oid]) {
-            continue;
-          }
-          int nid = remap[oid];
-          if (nid == -1) {
-            continue;
-          }
-          if (nid == -2) {
-            BlockState st = origPal.valueFor(oid);
-            freshStates.set(idx, st);
-            Palette<BlockState> nextPal = freshStates.data.palette();
-            if (nextPal != curPal) {
-              curPal = nextPal;
-              curStorage = freshStates.data.storage();
-              for (int i = 0; i < sz; i++) {
-                if (remap[i] >= 0) {
-                  remap[i] = curPal.idFor(origPal.valueFor(i), freshStates);
-                }
-              }
-            }
-            remap[oid] = curPal.idFor(st, freshStates);
-          } else {
-            curStorage.set(idx, nid);
-          }
-        }
-      }
-    }
-    return new LevelChunkSection(freshStates, reuseBiomes(orig));
-  }
-
-  private static void mutateDenseSectionInPlace(ApplyCtx ctx, LevelChunkSection section,
-    long[][] keep, long[][] surf1, int by, BlockState fill, boolean[] lutNorm) {
-    int[] buf = null;
-    if (surf1 != null) {
-      buf = ctx.scratch().unpackBuf;
-      section.getStates().data.storage().unpack(buf);
-    }
-    PalettedContainer<BlockState> dstStates = section.getStates();
-    int fillId = dstStates.data.palette().idFor(fill, dstStates);
-    BitStorage dstStorage = dstStates.data.storage();
-    for (int y = 0; y < 16; y++) {
-      long[] k = keep[by + y];
-      long[] s1 = surf1 != null ? surf1[by + y] : null;
-      int yOff = y << 8;
-      for (int w = 0; w < 4; w++) {
-        int zBase = w << 2;
-        long cullBits = ~k[w];
-        while (cullBits != 0L) {
-          int tz = Long.numberOfTrailingZeros(cullBits);
-          cullBits &= cullBits - 1;
-          dstStorage.set(yOff | ((zBase | (tz >>> 4)) << 4) | (tz & 15), fillId);
-        }
-        if (s1 != null) {
-          long innerOnly = k[w] & ~s1[w];
-          while (innerOnly != 0L) {
-            int tz = Long.numberOfTrailingZeros(innerOnly);
-            innerOnly &= innerOnly - 1;
-            int idx = yOff | ((zBase | (tz >>> 4)) << 4) | (tz & 15);
-            if (lutNorm[buf[idx]]) {
-              dstStorage.set(idx, fillId);
-            }
-          }
-        }
-      }
-    }
+    return changed;
   }
 
   /**
@@ -899,26 +1112,49 @@ final class ChunkShell {
     return count;
   }
 
-  private static void stripBuriedLight(DataLayer[] skyLight, DataLayer[] blockLight, boolean[] fullyUnified, int activeSecs) {
+  private static void stripAndDenoiseLight(DataLayer[] skyLight, DataLayer[] blockLight,
+    byte[] kind, boolean[] needWork, boolean[] fullyUnified, long[][] keep, int activeSecs) {
     for (int s = 0; s < activeSecs; s++) {
-      if (!fullyUnified[s]) {
+      if (kind[s] == KIND_ALL_OPEN) {
         continue;
       }
-      boolean belowUnified = s == 0 || fullyUnified[s - 1];
-      boolean aboveUnified = s + 1 < activeSecs && fullyUnified[s + 1];
-      if (belowUnified && aboveUnified) {
-        int lightIndex = s + 1;
-        if (skyLight != null && lightIndex < skyLight.length) {
-          skyLight[lightIndex] = null;
+      int lightIndex = s + 1;
+      if (fullyUnified[s]) {
+        boolean belowUnified = s == 0 || fullyUnified[s - 1];
+        boolean aboveUnified = s + 1 < activeSecs && fullyUnified[s + 1];
+        if (belowUnified && aboveUnified) {
+          if (skyLight != null && lightIndex < skyLight.length) {
+            skyLight[lightIndex] = null;
+          }
+          if (blockLight != null && lightIndex < blockLight.length) {
+            blockLight[lightIndex] = null;
+          }
+          continue;
         }
-        if (blockLight != null && lightIndex < blockLight.length) {
-          blockLight[lightIndex] = null;
+      }
+      if (keep == null) {
+        continue;
+      }
+      if (!needWork[s]) {
+        if (skyLight != null && lightIndex < skyLight.length && skyLight[lightIndex] != null && !skyLight[lightIndex].isEmpty()) {
+          skyLight[lightIndex] = SectionCompactor.EMPTY_LIGHT;
         }
+        if (blockLight != null && lightIndex < blockLight.length && blockLight[lightIndex] != null && !blockLight[lightIndex].isEmpty()) {
+          blockLight[lightIndex] = SectionCompactor.EMPTY_LIGHT;
+        }
+        continue;
+      }
+      int by = s << 4;
+      if (skyLight != null && lightIndex < skyLight.length) {
+        skyLight[lightIndex] = SectionCompactor.zeroCulledLight(skyLight[lightIndex], keep, by);
+      }
+      if (blockLight != null && lightIndex < blockLight.length) {
+        blockLight[lightIndex] = SectionCompactor.zeroCulledLight(blockLight[lightIndex], keep, by);
       }
     }
   }
 
-  private static byte classifySection(LevelChunkSection section, BlockState upperFiller, BlockState lowerFiller) {
+  private static byte classifySection(LevelChunkSection section, BlockState filler) {
     if (section.hasOnlyAir()) {
       return KIND_ALL_OPEN;
     }
@@ -933,7 +1169,7 @@ final class ChunkShell {
         BlockState st = palette.valueFor(i);
         if ((stateFlags(st) & FLAG_OCCLUDER) != 0) {
           anyOpaque = true;
-          if (st != upperFiller && st != lowerFiller) {
+          if (st != filler) {
             anyNonFiller = true;
           }
         } else {
@@ -949,7 +1185,7 @@ final class ChunkShell {
       return KIND_MIXED;
     }
     if (!section.maybeHas(st -> (stateFlags(st) & FLAG_OCCLUDER) == 0)) {
-      return section.maybeHas(st -> st != upperFiller && st != lowerFiller)
+      return section.maybeHas(st -> st != filler)
         ? KIND_ALL_SOLID_MIXED : KIND_ALL_SOLID_UNIFORM;
     }
     if (!section.maybeHas(st -> (stateFlags(st) & FLAG_OCCLUDER) != 0)) {
@@ -985,10 +1221,21 @@ final class ChunkShell {
     return computed;
   }
 
+  static boolean isOpen(BlockState state) {
+    return (stateFlags(state) & FLAG_OCCLUDER) == 0;
+  }
+
+  static boolean isSafeFill(BlockState state) {
+    return (stateFlags(state) & FLAG_SAFE_FILL) != 0;
+  }
+
   private static byte computeStateFlags(BlockState state) {
     byte flags = FLAG_INIT;
     if (state.canOcclude() && state.isSolidRender()) {
       flags |= FLAG_OCCLUDER;
+      if (!state.hasBlockEntity()) {
+        flags |= FLAG_SAFE_FILL;
+      }
     }
     if (innerNormalizableBlocks().contains(state.getBlock())) {
       flags |= FLAG_INNER_NORM;
@@ -1013,25 +1260,15 @@ final class ChunkShell {
     return Blocks.DEEPSLATE.defaultBlockState();
   }
 
-  @SuppressWarnings("unchecked")
-  private static PalettedContainer<Holder<Biome>> reuseBiomes(LevelChunkSection source) {
-    PalettedContainerRO<Holder<Biome>> biomes = source.getBiomes();
-    if (biomes instanceof PalettedContainer<?> mutable) {
-      return (PalettedContainer<Holder<Biome>>) mutable;
-    }
-    return biomes.copy();
-  }
-
-  private static LevelChunkSection singleValueSection(ServerLevel level, LevelChunkSection source, BlockState filler) {
-    var states = new PalettedContainer<>(filler, level.palettedContainerFactory().blockStatesStrategy());
-    return new LevelChunkSection(states, reuseBiomes(source));
+  private static void collapseToSingleValue(Strategy<BlockState> strategy, LevelChunkSection section, BlockState filler) {
+    SectionCompactor.replaceStatesInPlace(section, new PalettedContainer<>(filler, strategy));
   }
 
   private static final class Scratch {
-    final int[] unpackBuf = new int[4096];
+    final SectionCompactor.Buffers compactor = new SectionCompactor.Buffers();
     boolean[] lutOpen = new boolean[257];
     boolean[] lutNorm = new boolean[257];
-    int[] remap = new int[257];
+    boolean[] lutMask = new boolean[257];
     long[][] cur = new long[384][4];
     long[][] nxt = new long[384][4];
     long[][] surf1 = new long[384][4];
@@ -1058,11 +1295,11 @@ final class ChunkShell {
       return this.lutNorm;
     }
 
-    int[] ensureRemap(int size) {
-      if (this.remap.length < size) {
-        this.remap = new int[size];
+    boolean[] ensureLutMask(int size) {
+      if (this.lutMask.length < size) {
+        this.lutMask = new boolean[size];
       }
-      return this.remap;
+      return this.lutMask;
     }
   }
 

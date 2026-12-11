@@ -128,16 +128,22 @@ final class ChunkCodec {
     }
     LevelChunkSection[] liveSections = chunk.getSections();
     LevelChunkSection[] sections = new LevelChunkSection[liveSections.length];
+    int activeBorderSections = 0;
     for (int i = 0; i < liveSections.length; i++) {
-      sections[i] = liveSections[i].copy();
+      LevelChunkSection live = liveSections[i];
+      if (!live.hasOnlyAir()) {
+        activeBorderSections = i + 1;
+      }
+      sections[i] = live.copy();
     }
     ChunkMask mask = options.mask();
     boolean stripContainers = options.stripContainers();
     var pos = chunk.getPos();
     int chunkX = PacketAccess.x(pos);
     int chunkZ = PacketAccess.z(pos);
-    ChunkShell.NeighborBorders neighborBorders = options.shellOptions() != null && ChunkShell.supported(level)
-      ? ChunkShell.captureNeighborBorders(world, level, chunkX, chunkZ, sections.length)
+    ChunkShell.NeighborBorders neighborBorders = options.shellOptions() != null
+      && ChunkShell.supported(level) && activeBorderSections > 0
+      ? ChunkShell.captureNeighborBorders(world, level, chunkX, chunkZ, activeBorderSections)
       : null;
     var lightEngine = level.getChunkSource().getLightEngine();
     int minSection = level.getMinSectionY();
@@ -207,12 +213,15 @@ final class ChunkCodec {
   }
 
   static ChunkData encodeLoaded(ServerLevel level, LoadedSnapshot snapshot, EncodeOptions options) {
-    ChunkShell.Result shellResult = options.shellOptions() != null
-      ? ChunkShell.apply(level, snapshot.sections(), snapshot.skyLight(), snapshot.blockLight(),
-        snapshot.neighborBorders(), options.shellOptions())
-      : ChunkShell.Result.NONE;
-    if (options.mask() != null) {
-      options.mask().apply(level, snapshot.sections());
+    ChunkShell.Result shellResult;
+    if (options.shellOptions() != null) {
+      shellResult = ChunkShell.apply(level, snapshot.sections(), snapshot.skyLight(), snapshot.blockLight(),
+        snapshot.neighborBorders(), options.shellOptions(), options.mask());
+    } else {
+      shellResult = ChunkShell.Result.NONE;
+      if (options.mask() != null) {
+        options.mask().apply(level, snapshot.sections());
+      }
     }
     List<EntityRecord> entities = snapshot.entities();
     if (shellResult != ChunkShell.Result.NONE && !entities.isEmpty()) {
@@ -286,6 +295,11 @@ final class ChunkCodec {
   }
 
   static DiskResult disk(ServerLevel level, int x, int z, CompoundTag tag, EncodeOptions options) {
+    return disk(level, x, z, tag, options, null);
+  }
+
+  static DiskResult disk(ServerLevel level, int x, int z, CompoundTag tag, EncodeOptions options,
+    DiskBorderCache diskBorders) {
     int version = tag.getIntOr("DataVersion", -1);
     int currentVersion = SharedConstants.getCurrentVersion().dataVersion().version();
     if (version < 0 || version > currentVersion) {
@@ -338,6 +352,9 @@ final class ChunkCodec {
       }
     }
     if (allAir && !biomeRetrogen) {
+      if (diskBorders != null && options.shellOptions() != null && ChunkShell.supported(level)) {
+        diskBorders.putAllOpen(level.getWorld().getUID(), x, z);
+      }
       ChunkData emptyChunk = tryEmptyFromLayers(level, x, z, skyLight, blockLight, options.updates());
       if (emptyChunk != null) {
         return new DiskResult(emptyChunk, null);
@@ -352,11 +369,21 @@ final class ChunkCodec {
         sections[i] = empty;
       }
     }
-    ChunkShell.Result shellResult = options.shellOptions() != null
-      ? ChunkShell.apply(level, sections, skyLight, blockLight, null, options.shellOptions())
-      : ChunkShell.Result.NONE;
-    if (options.mask() != null) {
-      options.mask().apply(level, sections);
+    ChunkShell.Result shellResult;
+    if (options.shellOptions() != null) {
+      ChunkShell.NeighborBorders diskNeighborBorders = null;
+      if (diskBorders != null && ChunkShell.supported(level)) {
+        java.util.UUID worldId = level.getWorld().getUID();
+        diskBorders.putFromSections(worldId, x, z, sections);
+        diskNeighborBorders = diskBorders.lookupBorders(worldId, x, z, sections.length);
+      }
+      shellResult = ChunkShell.apply(level, sections, skyLight, blockLight,
+        diskNeighborBorders, options.shellOptions(), options.mask());
+    } else {
+      shellResult = ChunkShell.Result.NONE;
+      if (options.mask() != null) {
+        options.mask().apply(level, sections);
+      }
     }
     boolean[] stripped = new boolean[1];
     List<EntityRecord> entities = diskBlockEntities(level, data, sections, shellResult, options.stripContainers(), stripped);

@@ -51,6 +51,7 @@ public final class ChunkSource implements AutoCloseable {
   private final ConcurrentHashMap<Key, Job> pending = new ConcurrentHashMap<>();
   private final Map<Key, ChunkData.Revision> revisions;
   private final Cache<ChunkData.Signature, ChunkData> updateBaselines;
+  private final DiskBorderCache diskBorders = new DiskBorderCache();
   private final Set<Block> hiddenBlocks;
   private final boolean surfaceShell;
   private final ChunkShell.Options shellOptions;
@@ -183,7 +184,7 @@ public final class ChunkSource implements AutoCloseable {
     return job.result.copy();
   }
 
-  private static ChunkAccess getLoadedLightChunk(ServerLevel level, int x, int z) {
+  static ChunkAccess getLoadedLightChunk(ServerLevel level, int x, int z) {
     LevelChunk full = level.getChunkSource().getChunkAtIfLoadedImmediately(x, z);
     if (full != null) {
       return full;
@@ -213,6 +214,7 @@ public final class ChunkSource implements AutoCloseable {
     if (this.revisions == null || this.closed) {
       return null;
     }
+    this.diskBorders.invalidate(world.getUID(), x, z);
     Key key = new Key(world.getUID(), x, z, this.surfaceShell);
     Key altKey = this.surfaceShell ? new Key(world.getUID(), x, z, false) : null;
     Job job;
@@ -264,6 +266,7 @@ public final class ChunkSource implements AutoCloseable {
       return;
     }
     UUID worldId = world.getUID();
+    this.diskBorders.invalidate(worldId, x, z);
     synchronized (this) {
       if (!this.closed) {
         this.invalidateKeyLocked(new Key(worldId, x, z, false));
@@ -343,6 +346,7 @@ public final class ChunkSource implements AutoCloseable {
         this.readDisk(level, job);
       } else {
         this.captures.increment();
+        this.diskBorders.invalidate(world.getUID(), job.key.x(), job.key.z());
         ChunkData emptyData = ChunkCodec.tryEmptyLoaded(level, chunk, this.revisions != null);
         if (emptyData != null) {
           if (job.recoveringLight) {
@@ -423,7 +427,7 @@ public final class ChunkSource implements AutoCloseable {
                 useShell ? this.shellOptions : null,
                 useShell && this.stripNonRenderedContainers,
                 this.revisions != null);
-              var result = ChunkCodec.disk(level, job.key.x(), job.key.z(), tag, encodeOptions);
+              var result = ChunkCodec.disk(level, job.key.x(), job.key.z(), tag, encodeOptions, this.diskBorders);
               if (result.issue() != null) {
                 this.diskIssues.get(result.issue()).increment();
                 job.diskUnavailable = result.issue() != ChunkCodec.DiskIssue.LIGHT;
@@ -618,6 +622,7 @@ public final class ChunkSource implements AutoCloseable {
     if (this.updateBaselines != null) {
       this.updateBaselines.invalidateAll();
     }
+    this.diskBorders.invalidateAll();
   }
 
   private record Key(UUID world, int x, int z, boolean shelled) {
