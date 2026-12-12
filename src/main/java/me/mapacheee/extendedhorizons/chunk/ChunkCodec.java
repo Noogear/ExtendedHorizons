@@ -70,7 +70,7 @@ final class ChunkCodec {
     ChunkShell.NeighborBorders neighborBorders, boolean strippedContainers) {
   }
 
-  record EncodeOptions(ChunkMask mask, ChunkShell.Options shellOptions, boolean stripContainers, boolean updates) {
+  record EncodeOptions(ChunkMask mask, boolean surfaceShell, boolean stripContainers, boolean updates) {
   }
 
   static boolean needsAsyncEncode(ServerLevel level, ChunkMask mask, boolean surfaceShell) {
@@ -141,7 +141,7 @@ final class ChunkCodec {
     var pos = chunk.getPos();
     int chunkX = PacketAccess.x(pos);
     int chunkZ = PacketAccess.z(pos);
-    ChunkShell.NeighborBorders neighborBorders = options.shellOptions() != null
+    ChunkShell.NeighborBorders neighborBorders = options.surfaceShell()
       && ChunkShell.supported(level) && activeBorderSections > 0
       ? ChunkShell.captureNeighborBorders(world, level, chunkX, chunkZ, activeBorderSections)
       : null;
@@ -214,9 +214,9 @@ final class ChunkCodec {
 
   static ChunkData encodeLoaded(ServerLevel level, LoadedSnapshot snapshot, EncodeOptions options) {
     ChunkShell.Result shellResult;
-    if (options.shellOptions() != null) {
+    if (options.surfaceShell()) {
       shellResult = ChunkShell.apply(level, snapshot.sections(), snapshot.skyLight(), snapshot.blockLight(),
-        snapshot.neighborBorders(), options.shellOptions(), options.mask());
+        snapshot.neighborBorders(), options.mask());
     } else {
       shellResult = ChunkShell.Result.NONE;
       if (options.mask() != null) {
@@ -352,7 +352,7 @@ final class ChunkCodec {
       }
     }
     if (allAir && !biomeRetrogen) {
-      if (diskBorders != null && options.shellOptions() != null && ChunkShell.supported(level)) {
+      if (diskBorders != null && options.surfaceShell() && ChunkShell.supported(level)) {
         diskBorders.putAllOpen(level.getWorld().getUID(), x, z);
       }
       ChunkData emptyChunk = tryEmptyFromLayers(level, x, z, skyLight, blockLight, options.updates());
@@ -370,7 +370,7 @@ final class ChunkCodec {
       }
     }
     ChunkShell.Result shellResult;
-    if (options.shellOptions() != null) {
+    if (options.surfaceShell()) {
       ChunkShell.NeighborBorders diskNeighborBorders = null;
       if (diskBorders != null && ChunkShell.supported(level)) {
         java.util.UUID worldId = level.getWorld().getUID();
@@ -378,7 +378,7 @@ final class ChunkCodec {
         diskNeighborBorders = diskBorders.lookupBorders(worldId, x, z, sections.length);
       }
       shellResult = ChunkShell.apply(level, sections, skyLight, blockLight,
-        diskNeighborBorders, options.shellOptions(), options.mask());
+        diskNeighborBorders, options.mask());
     } else {
       shellResult = ChunkShell.Result.NONE;
       if (options.mask() != null) {

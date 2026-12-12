@@ -45,7 +45,7 @@ class ChunkShellTest {
   }
 
   @Test
-  void preservesTwoBlockThickSurfaceShellAndCullsDeepCore() {
+  void preservesExactOneBlockSurfaceShellAndCullsSubsurfaceCore() {
     int activeSecs = 2;
     int height = activeSecs * 16;
     long[][] open = new long[height][4];
@@ -55,12 +55,11 @@ class ChunkShellTest {
       fillOpenLayer(open, y);
     }
 
-    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, 0, true);
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs);
 
     assertTrue(getBit(keep, 8, 21, 8)); // open air
     assertTrue(getBit(keep, 8, 20, 8)); // layer 1 visible surface
-    assertTrue(getBit(keep, 8, 19, 8)); // layer 2 physical shell thickness
-    assertFalse(getBit(keep, 8, 18, 8)); // layer 3 deep core culled
+    assertFalse(getBit(keep, 8, 19, 8)); // layer 2 subsurface culled under K=1
     assertFalse(getBit(keep, 8, 5, 8)); // deep solid culled
   }
 
@@ -79,7 +78,7 @@ class ChunkShellTest {
       }
     }
 
-    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, 0, false);
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs);
 
     // Interior air is 100% preserved.
     assertTrue(getBit(keep, 7, 8, 7));
@@ -87,16 +86,13 @@ class ChunkShellTest {
     assertTrue(getBit(keep, 4, 8, 7));
     assertTrue(getBit(keep, 7, 11, 7));
     assertTrue(getBit(keep, 7, 5, 7));
-    // Layer 2 thick wall preserved.
-    assertTrue(getBit(keep, 3, 8, 7));
-    assertTrue(getBit(keep, 7, 12, 7));
-    // Layer 3+ deep rock culled.
-    assertFalse(getBit(keep, 2, 8, 7));
-    assertFalse(getBit(keep, 7, 13, 7));
+    // Layer 2+ rock behind the walls is culled under K=1.
+    assertFalse(getBit(keep, 3, 8, 7));
+    assertFalse(getBit(keep, 7, 12, 7));
   }
 
   @Test
-  void preservesFloatingIslandThicknessOnAllSixSidesWhileCullingCore() {
+  void preservesFloatingIslandShellOnAllSixSidesWhileCullingCore() {
     int activeSecs = 2;
     int height = activeSecs * 16;
     long[][] open = new long[height][4];
@@ -113,58 +109,19 @@ class ChunkShellTest {
       }
     }
 
-    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, 0, true);
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs);
 
     // Air underneath the island is 100% preserved (zero floating-island bug).
     assertTrue(getBit(keep, 7, 9, 7));
     assertTrue(getBit(keep, 7, 0, 7));
-    // Bottom, top, and side faces + 2nd-layer thickness preserved.
+    // All 6 outer visible faces preserved.
     assertTrue(getBit(keep, 7, 10, 7));
-    assertTrue(getBit(keep, 7, 11, 7));
     assertTrue(getBit(keep, 7, 19, 7));
-    assertTrue(getBit(keep, 7, 18, 7));
     assertTrue(getBit(keep, 3, 15, 7));
-    assertTrue(getBit(keep, 4, 15, 7));
-    // Deep center of the 10x10x10 island (distance 5 from surface) is culled.
+    assertTrue(getBit(keep, 12, 15, 7));
+    // Interior core of the 10x10x10 island is culled.
+    assertFalse(getBit(keep, 7, 11, 7));
     assertFalse(getBit(keep, 7, 15, 7));
-  }
-
-  @Test
-  void adaptiveUndergroundUsesK2AboveZeroAndK1BelowZero() {
-    int activeSecs = 2; // s0 = sectionY -1 (Y=-16..-1), s1 = sectionY 0 (Y=0..15)
-    int height = activeSecs * 16;
-    long[][] open = new long[height][4];
-
-    // Open single-voxel pocket in deep underground (s0: y=8) and above Y=0 (s1: y=24).
-    setBit(open, 8, 8, 8);
-    setBit(open, 8, 24, 8);
-
-    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, -1, true);
-
-    // Below Y=0 (s0): K=1 only (distance 1 kept, distance 2 culled).
-    assertTrue(getBit(keep, 8, 8, 8));
-    assertTrue(getBit(keep, 9, 8, 8));
-    assertFalse(getBit(keep, 10, 8, 8));
-
-    // Above Y=0 (s1): K=2 (distance 1 and 2 kept, distance 3 culled).
-    assertTrue(getBit(keep, 8, 24, 8));
-    assertTrue(getBit(keep, 9, 24, 8));
-    assertTrue(getBit(keep, 10, 24, 8));
-    assertFalse(getBit(keep, 11, 24, 8));
-  }
-
-  @Test
-  void supportsThreeBlockThickShellWhenConfigured() {
-    int activeSecs = 1;
-    long[][] open = new long[16][4];
-    setBit(open, 8, 8, 8);
-
-    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 3, 0, false);
-
-    assertTrue(getBit(keep, 9, 8, 8)); // dist 1
-    assertTrue(getBit(keep, 10, 8, 8)); // dist 2
-    assertTrue(getBit(keep, 11, 8, 8)); // dist 3
-    assertFalse(getBit(keep, 12, 8, 8)); // dist 4 culled
   }
 
   @Test
@@ -173,29 +130,12 @@ class ChunkShellTest {
     int height = activeSecs * 16;
     long[][] open = new long[height][4]; // completely solid below y = height
 
-    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, 0, false);
+    long[][] keep = ChunkShell.dilateLayers(open, activeSecs);
 
-    // Top 2 layers exposed to open air above activeSecs are preserved; layer 3 below is culled.
+    // Top layer exposed to open air above activeSecs is preserved; layer 2 below is culled.
     for (int w = 0; w < 4; w++) {
       assertEquals(-1L, keep[height - 1][w]);
-      assertEquals(-1L, keep[height - 2][w]);
-      assertEquals(0L, keep[height - 3][w]);
-    }
-  }
-
-  @Test
-  void preservesBuildLimitSolidTopWhenActiveSectionsEqualTotalSections() {
-    int activeSecs = 2;
-    int height = activeSecs * 16;
-    long[][] open = new long[height][4];
-
-    long[][] keep = ChunkShell.dilateLayers(open, activeSecs, 2, 0, false);
-
-    // Space above world build limit is open sky: top 2 layers kept, 3rd layer below culled.
-    for (int w = 0; w < 4; w++) {
-      assertEquals(-1L, keep[height - 1][w]);
-      assertEquals(-1L, keep[height - 2][w]);
-      assertEquals(0L, keep[height - 3][w]);
+      assertEquals(0L, keep[height - 2][w]);
     }
   }
 
@@ -293,12 +233,52 @@ class ChunkShellTest {
     var env = new ChunkShell.Env(0, 63, Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState(), blockStrategy);
     LevelChunkSection[] secs = new LevelChunkSection[] {section};
     ChunkShell.apply(env, secs, new DataLayer[3], new DataLayer[3],
-      new ChunkShell.NeighborBorders(15, new byte[] {0}, new byte[] {0}, new long[1][][]),
-      ChunkShell.Options.DEFAULT, null);
+      new ChunkShell.NeighborBorders(15, new byte[] {0}, new byte[] {0}, new long[1][][]), null);
 
     assertEquals(4, secs[0].getStates().bitsPerEntry());
     assertEquals(Blocks.STONE.defaultBlockState(), secs[0].getStates().data.palette().valueFor(0));
     assertEquals(Blocks.AIR.defaultBlockState(), secs[0].getBlockState(8, 15, 8));
+  }
+
+  @Test
+  void suppressesIsolatedSingleOpenVoxelAndCollapsesSection() {
+    // Bottom section s0 is pure solid NETHERRACK with a single isolated 1x1x1 LAVA pocket at (8, 8, 8);
+    // Top section s1 is pure solid NETHERRACK so s0 has no sky exposure.
+    LevelChunkSection s0 = makeSection(Blocks.NETHERRACK.defaultBlockState());
+    s0.setBlockState(8, 8, 8, Blocks.LAVA.defaultBlockState(), false);
+    s0.setBlockState(9, 8, 8, Blocks.NETHER_QUARTZ_ORE.defaultBlockState(), false);
+    LevelChunkSection s1 = makeSection(Blocks.NETHERRACK.defaultBlockState());
+
+    var env = new ChunkShell.Env(0, 32, Blocks.NETHERRACK.defaultBlockState(), Blocks.NETHERRACK.defaultBlockState(), blockStrategy);
+    LevelChunkSection[] secs = new LevelChunkSection[] {s0, s1};
+    ChunkShell.apply(env, secs, new DataLayer[4], new DataLayer[4],
+      new ChunkShell.NeighborBorders(15, new byte[] {0, 0}, new byte[] {0, 0}, new long[2][][]));
+
+    // Isolated 1x1x1 LAVA pocket is suppressed -> entire s0 collapses to 0-bit single-value NETHERRACK.
+    assertEquals(1, secs[0].getStates().data.palette().getSize());
+    assertEquals(0, secs[0].getStates().bitsPerEntry());
+    assertEquals(Blocks.NETHERRACK.defaultBlockState(), secs[0].getBlockState(8, 8, 8));
+    assertEquals(Blocks.NETHERRACK.defaultBlockState(), secs[0].getBlockState(9, 8, 8));
+  }
+
+  @Test
+  void preservesTwoBlockOpenPocketWhileSuppressingIsolatedSingleVoxel() {
+    LevelChunkSection s0 = makeSection(Blocks.NETHERRACK.defaultBlockState());
+    // 2-block connected pocket at (4, 8, 4) and (5, 8, 4) must be preserved.
+    s0.setBlockState(4, 8, 4, Blocks.LAVA.defaultBlockState(), false);
+    s0.setBlockState(5, 8, 4, Blocks.LAVA.defaultBlockState(), false);
+    // Isolated 1x1x1 pocket at (12, 8, 12) must be suppressed.
+    s0.setBlockState(12, 8, 12, Blocks.LAVA.defaultBlockState(), false);
+    LevelChunkSection s1 = makeSection(Blocks.NETHERRACK.defaultBlockState());
+
+    var env = new ChunkShell.Env(0, 32, Blocks.NETHERRACK.defaultBlockState(), Blocks.NETHERRACK.defaultBlockState(), blockStrategy);
+    LevelChunkSection[] secs = new LevelChunkSection[] {s0, s1};
+    ChunkShell.apply(env, secs, new DataLayer[4], new DataLayer[4],
+      new ChunkShell.NeighborBorders(15, new byte[] {0, 0}, new byte[] {0, 0}, new long[2][][]));
+
+    assertEquals(Blocks.LAVA.defaultBlockState(), secs[0].getBlockState(4, 8, 4));
+    assertEquals(Blocks.LAVA.defaultBlockState(), secs[0].getBlockState(5, 8, 4));
+    assertEquals(Blocks.NETHERRACK.defaultBlockState(), secs[0].getBlockState(12, 8, 12));
   }
 
   @Test
@@ -351,8 +331,7 @@ class ChunkShellTest {
       Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState());
     LevelChunkSection[] secs = new LevelChunkSection[] {belowZero, mixed};
     ChunkShell.apply(env, secs, new DataLayer[4], new DataLayer[4],
-      new ChunkShell.NeighborBorders(15, new byte[] {0, 0}, new byte[] {0, 0}, new long[2][][]),
-      ChunkShell.Options.DEFAULT, mask);
+      new ChunkShell.NeighborBorders(15, new byte[] {0, 0}, new byte[] {0, 0}, new long[2][][]), mask);
 
     // Below-zero all-STONE section must collapse to DEEPSLATE, not be skipped as uniform.
     assertEquals(Blocks.DEEPSLATE.defaultBlockState(), secs[0].getBlockState(0, 0, 0));
@@ -376,43 +355,18 @@ class ChunkShellTest {
     var env = new ChunkShell.Env(4, 63, Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState(), blockStrategy);
     LevelChunkSection[] secs = new LevelChunkSection[] {desert};
     ChunkShell.apply(env, secs, new DataLayer[3], new DataLayer[3],
-      new ChunkShell.NeighborBorders(15, new byte[] {0}, new byte[] {0}, new long[1][][]),
-      ChunkShell.Options.DEFAULT);
+      new ChunkShell.NeighborBorders(15, new byte[] {0}, new byte[] {0}, new long[1][][]));
 
     // Exposed SAND at y=14 and AIR at y=15 must stay intact; STONE must never be injected into palette.
     assertEquals(Blocks.AIR.defaultBlockState(), secs[0].getBlockState(8, 15, 8));
     assertEquals(Blocks.SAND.defaultBlockState(), secs[0].getBlockState(8, 14, 8));
-    // Inner SAND at y=13 (depth 2) and buried voxels must normalize/cull to SANDSTONE (existing safe occluder).
+    // Subsurface SAND at y=13 and buried voxels cull to SANDSTONE (existing safe occluder).
     assertEquals(Blocks.SANDSTONE.defaultBlockState(), secs[0].getBlockState(8, 13, 8));
     assertEquals(Blocks.SANDSTONE.defaultBlockState(), secs[0].getBlockState(8, 0, 8));
     var pal = secs[0].getStates().data.palette();
     for (int i = 0; i < pal.getSize(); i++) {
       assertFalse(pal.valueFor(i).is(Blocks.STONE), "STONE must not be injected into non-stone section palette");
     }
-  }
-
-  @Test
-  void subsurfaceInnerLayerNormalizesDirtWhilePreservingExposedSurface() {
-    LevelChunkSection hill = makeSection(Blocks.STONE.defaultBlockState());
-    for (int z = 0; z < 16; z++) {
-      for (int x = 0; x < 16; x++) {
-        hill.setBlockState(x, 15, z, Blocks.AIR.defaultBlockState(), false);
-        hill.setBlockState(x, 14, z, Blocks.GRASS_BLOCK.defaultBlockState(), false);
-        hill.setBlockState(x, 13, z, Blocks.DIRT.defaultBlockState(), false);
-        hill.setBlockState(x, 12, z, Blocks.DIRT.defaultBlockState(), false);
-      }
-    }
-    var env = new ChunkShell.Env(4, 63, Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState(), blockStrategy);
-    LevelChunkSection[] secs = new LevelChunkSection[] {hill};
-    ChunkShell.apply(env, secs, new DataLayer[3], new DataLayer[3],
-      new ChunkShell.NeighborBorders(15, new byte[] {0}, new byte[] {0}, new long[1][][]),
-      ChunkShell.Options.DEFAULT);
-
-    assertEquals(Blocks.AIR.defaultBlockState(), secs[0].getBlockState(8, 15, 8));
-    assertEquals(Blocks.GRASS_BLOCK.defaultBlockState(), secs[0].getBlockState(8, 14, 8));
-    // Depth-2 DIRT at y=13 is normalized to STONE; buried y=12 is culled to STONE.
-    assertEquals(Blocks.STONE.defaultBlockState(), secs[0].getBlockState(8, 13, 8));
-    assertEquals(Blocks.STONE.defaultBlockState(), secs[0].getBlockState(8, 12, 8));
   }
 
   @Test
@@ -437,7 +391,7 @@ class ChunkShellTest {
     targetSec.setBlockState(4, 8, 4, Blocks.DIAMOND_ORE.defaultBlockState(), false);
     var env = new ChunkShell.Env(0, 63, Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState(), blockStrategy);
     LevelChunkSection[] secs = new LevelChunkSection[] {targetSec};
-    ChunkShell.apply(env, secs, new DataLayer[3], new DataLayer[3], borders, ChunkShell.Options.DEFAULT);
+    ChunkShell.apply(env, secs, new DataLayer[3], new DataLayer[3], borders);
 
     assertEquals(Blocks.DIAMOND_ORE.defaultBlockState(), secs[0].getBlockState(15, 8, 7));
     assertEquals(Blocks.STONE.defaultBlockState(), secs[0].getBlockState(4, 8, 4));

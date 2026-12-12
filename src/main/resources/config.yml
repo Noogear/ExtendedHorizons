@@ -32,12 +32,6 @@ chunk-updates:
 culling:
   surface-shell:
     enabled: true
-    # Inward physical shell thickness (1-3 blocks). 2 preserves real wall/island thickness with 0% 360-degree visual error.
-    thickness: 2
-    # Use configured thickness above Y=0 and K=1 deep underground (Y<0) for optimal bandwidth and speed.
-    adaptive-underground: true
-    # Normalize buried ores and stone noise inside inner shell layers (layer 2+) to stone/deepslate.
-    normalize-inner-ores: true
     strip-non-rendered-containers: true
   defer-native-promotion: true
   bedrock-skip-shell: true
