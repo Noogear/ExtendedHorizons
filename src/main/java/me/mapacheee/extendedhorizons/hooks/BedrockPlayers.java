@@ -93,19 +93,7 @@ public final class BedrockPlayers {
     return bridge.contains(id);
   }
 
-  private static final class LookupBridge {
-    private final Plugin plugin;
-    private final MethodHandle getInstance;
-    private final MethodHandle isBedrock;
-    private final long retryAfterNanos;
-
-    private LookupBridge(Plugin plugin, MethodHandle getInstance, MethodHandle isBedrock, long retryAfterNanos) {
-      this.plugin = plugin;
-      this.getInstance = getInstance;
-      this.isBedrock = isBedrock;
-      this.retryAfterNanos = retryAfterNanos;
-    }
-
+  private record LookupBridge(Plugin plugin, MethodHandle getInstance, MethodHandle isBedrock, long retryAfterNanos) {
     boolean shouldRetry() {
       return this.retryAfterNanos != 0L && System.nanoTime() >= this.retryAfterNanos;
     }
@@ -114,9 +102,8 @@ public final class BedrockPlayers {
       try {
         Class<?> api = Class.forName(className, true, plugin.getClass().getClassLoader());
         var lookup = MethodHandles.publicLookup();
-        Method instanceRef = api.getMethod(instanceMethod);
-        Method checkRef = api.getMethod(lookupMethod, UUID.class);
-        return new LookupBridge(plugin, lookup.unreflect(instanceRef), lookup.unreflect(checkRef), 0L);
+        return new LookupBridge(plugin, lookup.unreflect(api.getMethod(instanceMethod)),
+          lookup.unreflect(api.getMethod(lookupMethod, UUID.class)), 0L);
       } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
         return new LookupBridge(plugin, null, null, System.nanoTime() + RETRY_BACKOFF_NANOS);
       }
@@ -135,25 +122,13 @@ public final class BedrockPlayers {
     }
   }
 
-  private static final class SessionHandles {
-    private final Class<?> sessionClass;
-    private final MethodHandle setServerRenderDistance;
-    private final MethodHandle sendUpstreamPacket;
-
-    private SessionHandles(Class<?> sessionClass, MethodHandle setServerRenderDistance, MethodHandle sendUpstreamPacket) {
-      this.sessionClass = sessionClass;
-      this.setServerRenderDistance = setServerRenderDistance;
-      this.sendUpstreamPacket = sendUpstreamPacket;
-    }
-
+  private record SessionHandles(Class<?> sessionClass, MethodHandle setServerRenderDistance, MethodHandle sendUpstreamPacket) {
     static SessionHandles tryResolve(Class<?> sessionCls, Class<?> bedrockPktCls) {
       try {
         var lookup = MethodHandles.publicLookup();
-        return new SessionHandles(
-          sessionCls,
+        return new SessionHandles(sessionCls,
           lookup.unreflect(sessionCls.getMethod("setServerRenderDistance", int.class)),
-          lookup.unreflect(sessionCls.getMethod("sendUpstreamPacket", bedrockPktCls))
-        );
+          lookup.unreflect(sessionCls.getMethod("sendUpstreamPacket", bedrockPktCls)));
       } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
         return null;
       }

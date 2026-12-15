@@ -132,24 +132,16 @@ public final class PacketAccess {
     for (String name : names) {
       try {
         MethodHandle target = lookup.findVirtual(owner, name, MethodType.methodType(int.class));
-        CallSite site = LambdaMetafactory.metafactory(
-          lookup,
-          "applyAsInt",
-          MethodType.methodType(ToIntFunction.class),
-          MethodType.methodType(int.class, Object.class),
-          target,
-          MethodType.methodType(int.class, owner)
-        );
-        return (ToIntFunction<T>) site.getTarget().invokeExact();
-      } catch (Throwable ignored) {
-      }
+        return (ToIntFunction<T>) LambdaMetafactory.metafactory(lookup, "applyAsInt",
+          MethodType.methodType(ToIntFunction.class), MethodType.methodType(int.class, Object.class),
+          target, MethodType.methodType(int.class, owner)).getTarget().invokeExact();
+      } catch (Throwable ignored) {}
     }
     for (String name : names) {
       try {
         VarHandle field = lookup.findVarHandle(owner, name, int.class);
         return instance -> (int) field.get(instance);
-      } catch (NoSuchFieldException | IllegalAccessException ignored) {
-      }
+      } catch (NoSuchFieldException | IllegalAccessException ignored) {}
     }
     throw new IllegalStateException("Missing " + owner.getName() + "." + names[0]);
   }
@@ -160,24 +152,16 @@ public final class PacketAccess {
     for (String name : names) {
       try {
         MethodHandle target = lookup.findVirtual(owner, name, MethodType.methodType(type));
-        CallSite site = LambdaMetafactory.metafactory(
-          lookup,
-          "apply",
-          MethodType.methodType(Function.class),
-          MethodType.methodType(Object.class, Object.class),
-          target,
-          MethodType.methodType(type, owner)
-        );
-        return (Function<T, R>) site.getTarget().invokeExact();
-      } catch (Throwable ignored) {
-      }
+        return (Function<T, R>) LambdaMetafactory.metafactory(lookup, "apply",
+          MethodType.methodType(Function.class), MethodType.methodType(Object.class, Object.class),
+          target, MethodType.methodType(type, owner)).getTarget().invokeExact();
+      } catch (Throwable ignored) {}
     }
     for (String name : names) {
       try {
         VarHandle field = lookup.findVarHandle(owner, name, type);
         return instance -> (R) field.get(instance);
-      } catch (NoSuchFieldException | IllegalAccessException ignored) {
-      }
+      } catch (NoSuchFieldException | IllegalAccessException ignored) {}
     }
     throw new IllegalStateException("Missing " + owner.getName() + "." + names[0]);
   }

@@ -4,7 +4,6 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.StampedLock;
-import java.util.function.Consumer;
 
 /**
  * 16-way striped StampedLock cache with primitive long keys and Clock-LRU eviction.
@@ -18,13 +17,21 @@ final class ChunkCache {
   private final Stripe[] stripes = new Stripe[STRIPES];
   private final ReentrantLock evictionLock = new ReentrantLock();
   private final long maxBytes;
-  private long totalBytes;
+  private volatile long totalBytes;
   private Node clockHead;
   private Node clockHand;
-  private int clockCount;
+  private volatile int clockCount;
 
   ChunkCache(long maxBytes) {
-    this.maxBytes = Math.max(1024L * 1024L, maxBytes);
+    this(Math.max(1024L * 1024L, maxBytes), true);
+  }
+
+  static ChunkCache forEntries(int maxEntries) {
+    return new ChunkCache(Math.max(64L, maxEntries), false);
+  }
+
+  private ChunkCache(long maxWeight, boolean ignored) {
+    this.maxBytes = maxWeight;
     for (int i = 0; i < STRIPES; i++) {
       this.stripes[i] = new Stripe();
     }
@@ -37,17 +44,22 @@ final class ChunkCache {
     return (int) h & STRIPE_MASK;
   }
 
+  long bytes() {
+    return this.totalBytes;
+  }
+
+  int size() {
+    return this.clockCount;
+  }
+
   Object get(long key, long now) {
     Stripe stripe = this.stripes[stripeIndex(key)];
-    long stamp = stripe.lock.tryOptimisticRead();
-    Node node = stripe.map.get(key);
-    if (!stripe.lock.validate(stamp)) {
-      stamp = stripe.lock.readLock();
-      try {
-        node = stripe.map.get(key);
-      } finally {
-        stripe.lock.unlockRead(stamp);
-      }
+    Node node;
+    long stamp = stripe.lock.readLock();
+    try {
+      node = stripe.map.get(key);
+    } finally {
+      stripe.lock.unlockRead(stamp);
     }
     if (node == null || node.removed) {
       return MISS;
@@ -62,7 +74,7 @@ final class ChunkCache {
     return node.data;
   }
 
-  void put(long key, ChunkData data, int weight, long expires, Consumer<Integer> onBytesDelta) {
+  void put(long key, Object data, int weight, long expires) {
     if (weight <= 0 || weight > this.maxBytes) {
       return;
     }
@@ -79,11 +91,6 @@ final class ChunkCache {
       stripe.lock.unlockWrite(stamp);
     }
 
-    int delta = weight - (old != null ? old.weight : 0);
-    if (delta != 0 && onBytesDelta != null) {
-      onBytesDelta.accept(delta);
-    }
-
     this.evictionLock.lock();
     try {
       if (old != null) {
@@ -92,7 +99,7 @@ final class ChunkCache {
       }
       this.linkClock(fresh);
       this.totalBytes += weight;
-      this.evictIfNeeded(onBytesDelta);
+      this.evictIfNeeded();
     } finally {
       this.evictionLock.unlock();
     }
@@ -207,7 +214,7 @@ final class ChunkCache {
     this.clockCount--;
   }
 
-  private void evictIfNeeded(Consumer<Integer> onBytesDelta) {
+  private void evictIfNeeded() {
     int guard = this.clockCount * 2 + 4;
     while (this.totalBytes > this.maxBytes && this.clockHand != null && guard-- > 0) {
       Node candidate = this.clockHand;
@@ -221,22 +228,17 @@ final class ChunkCache {
         continue;
       }
       Stripe stripe = this.stripes[stripeIndex(candidate.key)];
-      boolean removedFromMap = false;
       long stamp = stripe.lock.writeLock();
       try {
         if (stripe.map.get(candidate.key) == candidate) {
           stripe.map.remove(candidate.key);
           candidate.removed = true;
-          removedFromMap = true;
         }
       } finally {
         stripe.lock.unlockWrite(stamp);
       }
       this.unlinkClock(candidate);
       this.totalBytes -= candidate.weight;
-      if (removedFromMap && onBytesDelta != null) {
-        onBytesDelta.accept(-candidate.weight);
-      }
     }
   }
 
@@ -247,7 +249,7 @@ final class ChunkCache {
 
   private static final class Node {
     final long key;
-    final ChunkData data;
+    final Object data;
     final int weight;
     final long expires;
     volatile boolean accessed = true;
@@ -255,7 +257,7 @@ final class ChunkCache {
     Node prev;
     Node next;
 
-    Node(long key, ChunkData data, int weight, long expires) {
+    Node(long key, Object data, int weight, long expires) {
       this.key = key;
       this.data = data;
       this.weight = weight;

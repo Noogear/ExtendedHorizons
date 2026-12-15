@@ -38,6 +38,8 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.LongArrayTag;
 import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.StringTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.PalettedContainer;
@@ -175,7 +177,7 @@ final class ChunkCodec {
   }
 
   static boolean needsAsyncEncode(ServerLevel level, ChunkMask mask, boolean surfaceShell) {
-    return mask != null || (surfaceShell && ChunkShell.supported(level));
+    return mask != null || surfaceShell;
   }
 
   /**
@@ -242,8 +244,7 @@ final class ChunkCodec {
     var pos = chunk.getPos();
     int chunkX = PacketAccess.x(pos);
     int chunkZ = PacketAccess.z(pos);
-    ChunkShell.NeighborBorders neighborBorders = options.surfaceShell()
-      && ChunkShell.supported(level) && activeBorderSections > 0
+    ChunkShell.NeighborBorders neighborBorders = options.surfaceShell() && activeBorderSections > 0
       ? ChunkShell.captureNeighborBorders(world, level, chunkX, chunkZ, activeBorderSections)
       : null;
     DataLayer[] skyLight = new DataLayer[sections.length + 2];
@@ -364,9 +365,15 @@ final class ChunkCodec {
     }
     List<EntityRecord> entities = snapshot.entities();
     if (shellResult != ChunkShell.Result.NONE && !entities.isEmpty()) {
-      entities = entities.stream()
-        .filter(entity -> shellResult.keepBlock(entity.pos().getX(), entity.pos().getY(), entity.pos().getZ()))
-        .toList();
+      List<EntityRecord> kept = new ArrayList<>(entities.size());
+      for (int i = 0, n = entities.size(); i < n; i++) {
+        EntityRecord e = entities.get(i);
+        BlockPos p = e.pos();
+        if (shellResult.keepBlock(p.getX(), p.getY(), p.getZ())) {
+          kept.add(e);
+        }
+      }
+      entities = kept;
     }
     boolean modified = shellResult.modified() || options.mask() != null || snapshot.strippedContainers();
     return encode(level, snapshot.x(), snapshot.z(), snapshot.sections(), snapshot.heights(), entities,
@@ -433,10 +440,6 @@ final class ChunkCodec {
     }
   }
 
-  static DiskResult disk(ServerLevel level, int x, int z, CompoundTag tag, EncodeOptions options) {
-    return disk(level, x, z, tag, options, null);
-  }
-
   static DiskResult disk(ServerLevel level, int x, int z, CompoundTag tag, EncodeOptions options,
     DiskBorderCache diskBorders) {
     int version = tag.getIntOr("DataVersion", -1);
@@ -473,7 +476,7 @@ final class ChunkCodec {
       boolean nonEmpty = extractSectionsDirect(level, tag, sections, skyLight, blockLight, starlight, minSection, count);
       directBlockEntities = tag.getListOrEmpty("block_entities");
       if (!nonEmpty && directBlockEntities.isEmpty()) {
-        if (diskBorders != null && options.surfaceShell() && ChunkShell.supported(level)) {
+        if (diskBorders != null && options.surfaceShell()) {
           diskBorders.putAllOpen(level.getWorld().getUID(), x, z);
         }
         ChunkData emptyChunk = tryEmptyFromLayers(level, x, z, skyLight, blockLight, options.updates());
@@ -519,7 +522,7 @@ final class ChunkCodec {
     if (options.surfaceShell()) {
       ChunkShell.NeighborBorders diskNeighborBorders = null;
       java.util.UUID worldId = null;
-      if (diskBorders != null && ChunkShell.supported(level)) {
+      if (diskBorders != null) {
         worldId = level.getWorld().getUID();
         diskNeighborBorders = diskBorders.lookupBorders(worldId, x, z, sections.length);
       }
@@ -885,65 +888,40 @@ final class ChunkCodec {
 
   private static long[] murmur128Array(byte[] data, long seed) {
     int length = data.length;
-    long t1 = seed;
-    long t2 = seed;
+    long t1 = seed, t2 = seed;
     int blocks = length >>> 4;
     for (int i = 0; i < blocks; i++) {
       int idx = i << 4;
-      long k1 = (long) LONG_LE.get(data, idx);
-      long k2 = (long) LONG_LE.get(data, idx + 8);
-      k1 *= HASH_C1;
-      k1 = Long.rotateLeft(k1, 31);
-      k1 *= HASH_C2;
-      t1 ^= k1;
-      t1 = Long.rotateLeft(t1, 27);
-      t1 += t2;
+      t1 = Long.rotateLeft(t1 ^ mixK1((long) LONG_LE.get(data, idx)), 27) + t2;
       t1 = t1 * 5 + 0x52dce729L;
-
-      k2 *= HASH_C2;
-      k2 = Long.rotateLeft(k2, 33);
-      k2 *= HASH_C1;
-      t2 ^= k2;
-      t2 = Long.rotateLeft(t2, 31);
-      t2 += t1;
+      t2 = Long.rotateLeft(t2 ^ mixK2((long) LONG_LE.get(data, idx + 8)), 31) + t1;
       t2 = t2 * 5 + 0x38495ab5L;
     }
     int tail = blocks << 4;
-    long tk1 = 0L;
-    long tk2 = 0L;
-    switch (length & 15) {
-      case 15: tk2 ^= ((long) data[tail + 14] & 0xffL) << 48;
-      case 14: tk2 ^= ((long) data[tail + 13] & 0xffL) << 40;
-      case 13: tk2 ^= ((long) data[tail + 12] & 0xffL) << 32;
-      case 12: tk2 ^= ((long) data[tail + 11] & 0xffL) << 24;
-      case 11: tk2 ^= ((long) data[tail + 10] & 0xffL) << 16;
-      case 10: tk2 ^= ((long) data[tail + 9] & 0xffL) << 8;
-      case 9:  tk2 ^= ((long) data[tail + 8] & 0xffL);
-               tk2 *= HASH_C2;
-               tk2 = Long.rotateLeft(tk2, 33);
-               tk2 *= HASH_C1;
-               t2 ^= tk2;
-      case 8:  tk1 ^= ((long) data[tail + 7] & 0xffL) << 56;
-      case 7:  tk1 ^= ((long) data[tail + 6] & 0xffL) << 48;
-      case 6:  tk1 ^= ((long) data[tail + 5] & 0xffL) << 40;
-      case 5:  tk1 ^= ((long) data[tail + 4] & 0xffL) << 32;
-      case 4:  tk1 ^= ((long) data[tail + 3] & 0xffL) << 24;
-      case 3:  tk1 ^= ((long) data[tail + 2] & 0xffL) << 16;
-      case 2:  tk1 ^= ((long) data[tail + 1] & 0xffL) << 8;
-      case 1:  tk1 ^= ((long) data[tail] & 0xffL);
-               tk1 *= HASH_C1;
-               tk1 = Long.rotateLeft(tk1, 31);
-               tk1 *= HASH_C2;
-               t1 ^= tk1;
+    int rem = length & 15;
+    if (rem > 0) {
+      long tk1 = 0L, tk2 = 0L;
+      for (int i = Math.min(rem, 8) - 1; i >= 0; i--) tk1 = (tk1 << 8) | (data[tail + i] & 0xffL);
+      for (int i = rem - 1; i >= 8; i--) tk2 = (tk2 << 8) | (data[tail + i] & 0xffL);
+      t1 ^= mixK1(tk1);
+      if (rem > 8) t2 ^= mixK2(tk2);
     }
-    t1 ^= length;
-    t2 ^= length;
-    t1 += t2;
-    t2 += t1;
-    t1 = fmix64(t1);
-    t2 = fmix64(t2);
-    t1 += t2;
-    t2 += t1;
+    return finishMurmur(t1, t2, length);
+  }
+
+  private static long mixK1(long k) {
+    return Long.rotateLeft(k * HASH_C1, 31) * HASH_C2;
+  }
+
+  private static long mixK2(long k) {
+    return Long.rotateLeft(k * HASH_C2, 33) * HASH_C1;
+  }
+
+  private static long[] finishMurmur(long t1, long t2, int length) {
+    t1 ^= length; t2 ^= length;
+    t1 += t2; t2 += t1;
+    t1 = fmix64(t1); t2 = fmix64(t2);
+    t1 += t2; t2 += t1;
     return new long[]{t1, t2};
   }
 
@@ -965,67 +943,25 @@ final class ChunkCodec {
   }
 
   private static long[] murmur128(ByteBuf buffer, int offset, int length) {
-    // Compute 128-bit MurmurHash3 directly over the ByteBuf without allocations or SHA-256 overhead.
-    long t1 = 0L;
-    long t2 = 0L;
+    long t1 = 0L, t2 = 0L;
     int tBlocks = length >>> 4;
     for (int i = 0; i < tBlocks; i++) {
       int idx = offset + (i << 4);
-      long k1 = buffer.getLongLE(idx);
-      long k2 = buffer.getLongLE(idx + 8);
-      k1 *= HASH_C1;
-      k1 = Long.rotateLeft(k1, 31);
-      k1 *= HASH_C2;
-      t1 ^= k1;
-      t1 = Long.rotateLeft(t1, 27);
-      t1 += t2;
+      t1 = Long.rotateLeft(t1 ^ mixK1(buffer.getLongLE(idx)), 27) + t2;
       t1 = t1 * 5 + 0x52dce729L;
-
-      k2 *= HASH_C2;
-      k2 = Long.rotateLeft(k2, 33);
-      k2 *= HASH_C1;
-      t2 ^= k2;
-      t2 = Long.rotateLeft(t2, 31);
-      t2 += t1;
+      t2 = Long.rotateLeft(t2 ^ mixK2(buffer.getLongLE(idx + 8)), 31) + t1;
       t2 = t2 * 5 + 0x38495ab5L;
     }
-    int tTail = offset + (tBlocks << 4);
-    long tk1 = 0L;
-    long tk2 = 0L;
-    switch (length & 15) {
-      case 15: tk2 ^= ((long) buffer.getByte(tTail + 14) & 0xffL) << 48;
-      case 14: tk2 ^= ((long) buffer.getByte(tTail + 13) & 0xffL) << 40;
-      case 13: tk2 ^= ((long) buffer.getByte(tTail + 12) & 0xffL) << 32;
-      case 12: tk2 ^= ((long) buffer.getByte(tTail + 11) & 0xffL) << 24;
-      case 11: tk2 ^= ((long) buffer.getByte(tTail + 10) & 0xffL) << 16;
-      case 10: tk2 ^= ((long) buffer.getByte(tTail + 9) & 0xffL) << 8;
-      case 9:  tk2 ^= ((long) buffer.getByte(tTail + 8) & 0xffL);
-               tk2 *= HASH_C2;
-               tk2 = Long.rotateLeft(tk2, 33);
-               tk2 *= HASH_C1;
-               t2 ^= tk2;
-      case 8:  tk1 ^= ((long) buffer.getByte(tTail + 7) & 0xffL) << 56;
-      case 7:  tk1 ^= ((long) buffer.getByte(tTail + 6) & 0xffL) << 48;
-      case 6:  tk1 ^= ((long) buffer.getByte(tTail + 5) & 0xffL) << 40;
-      case 5:  tk1 ^= ((long) buffer.getByte(tTail + 4) & 0xffL) << 32;
-      case 4:  tk1 ^= ((long) buffer.getByte(tTail + 3) & 0xffL) << 24;
-      case 3:  tk1 ^= ((long) buffer.getByte(tTail + 2) & 0xffL) << 16;
-      case 2:  tk1 ^= ((long) buffer.getByte(tTail + 1) & 0xffL) << 8;
-      case 1:  tk1 ^= ((long) buffer.getByte(tTail) & 0xffL);
-               tk1 *= HASH_C1;
-               tk1 = Long.rotateLeft(tk1, 31);
-               tk1 *= HASH_C2;
-               t1 ^= tk1;
+    int tail = offset + (tBlocks << 4);
+    int rem = length & 15;
+    if (rem > 0) {
+      long tk1 = 0L, tk2 = 0L;
+      for (int i = Math.min(rem, 8) - 1; i >= 0; i--) tk1 = (tk1 << 8) | (buffer.getByte(tail + i) & 0xffL);
+      for (int i = rem - 1; i >= 8; i--) tk2 = (tk2 << 8) | (buffer.getByte(tail + i) & 0xffL);
+      t1 ^= mixK1(tk1);
+      if (rem > 8) t2 ^= mixK2(tk2);
     }
-    t1 ^= length;
-    t2 ^= length;
-    t1 += t2;
-    t2 += t1;
-    t1 = fmix64(t1);
-    t2 = fmix64(t2);
-    t1 += t2;
-    t2 += t1;
-    return new long[]{t1, t2};
+    return finishMurmur(t1, t2, length);
   }
 
   private static long fmix64(long k) {
@@ -1049,37 +985,13 @@ final class ChunkCodec {
 
   private static void writeHeightmaps(RegistryFriendlyByteBuf output, ServerLevel level,
     LevelChunkSection[] sections, Map<Heightmap.Types, long[]> stored) {
-    Map<Heightmap.Types, long[]> maps = new EnumMap<>(Heightmap.Types.class);
-    int bits = Mth.ceillog2(level.getHeight() + 1);
-    int expectedLength = (256 + (64 / bits) - 1) / (64 / bits);
-    for (Heightmap.Types type : Heightmap.Types.values()) {
-      if (!type.sendToClient()) {
-        continue;
-      }
-      long[] heights = stored.get(type);
-      if (heights == null || heights.length != expectedLength) {
-        SimpleBitStorage rebuilt = new SimpleBitStorage(bits, 256);
-        for (int z = 0; z < 16; z++) {
-          for (int x = 0; x < 16; x++) {
-            for (int y = level.getHeight() - 1; y >= 0; y--) {
-              if (type.isOpaque().test(sections[y >> 4].getBlockState(x, y & 15, z))) {
-                rebuilt.set((z << 4) | x, y + 1);
-                break;
-              }
-            }
-          }
-        }
-        heights = rebuilt.getRaw();
-      }
-      maps.put(type, heights);
-    }
+    Map<Heightmap.Types, long[]> maps = prepareHeightmaps(level, sections, stored);
     output.writeVarInt(maps.size());
     maps.forEach((type, heights) -> {
       Heightmap.Types.STREAM_CODEC.encode(output, type);
       ByteBufCodecs.LONG_ARRAY.encode(output, heights);
     });
   }
-
 
   private static boolean extractSectionsDirect(ServerLevel level, CompoundTag tag, LevelChunkSection[] sections,
     DataLayer[] skyLight, DataLayer[] blockLight, boolean starlight, int minSection, int count) {
@@ -1139,7 +1051,7 @@ final class ChunkCodec {
     if (blocksTag.get("palette") instanceof ListTag paletteTag) {
       int size = paletteTag.size();
       if (size == 1 && !blocksTag.contains("data")) {
-        BlockState state = parseBlockStateTag(paletteTag.getCompound(0).orElse(null));
+        BlockState state = parseBlockStateTag(paletteTag.get(0));
         if (state != null) {
           return new PalettedContainer<>(state, factory.blockStatesStrategy());
         }
@@ -1147,7 +1059,7 @@ final class ChunkCodec {
         List<BlockState> entries = new ArrayList<>(size);
         boolean ok = true;
         for (int i = 0; i < size; i++) {
-          BlockState state = parseBlockStateTag(paletteTag.getCompound(i).orElse(null));
+          BlockState state = parseBlockStateTag(paletteTag.get(i));
           if (state == null) {
             ok = false;
             break;
@@ -1166,15 +1078,27 @@ final class ChunkCodec {
     return factory.blockStatesContainerCodec().parse(NbtOps.INSTANCE, blocksTag).getOrThrow();
   }
 
-  private static BlockState parseBlockStateTag(CompoundTag entry) {
-    if (entry == null) {
+  private static BlockState parseBlockStateTag(Tag raw) {
+    if (raw instanceof StringTag st) {
+      return resolveSimpleBlockState(st.value());
+    }
+    if (!(raw instanceof CompoundTag entry)) {
       return null;
     }
-    String name = entry.getStringOr("Name", "");
-    if (name.isEmpty()) {
-      return null;
+    if (entry.get("") instanceof StringTag wrapped) {
+      return resolveSimpleBlockState(wrapped.value());
     }
-    var propsTag = entry.get("Properties");
+    String name = entry.getStringOr("id", "");
+    Tag propsTag;
+    if (!name.isEmpty()) {
+      propsTag = entry.get("properties");
+    } else {
+      name = entry.getStringOr("Name", "");
+      if (name.isEmpty()) {
+        return null;
+      }
+      propsTag = entry.get("Properties");
+    }
     if (propsTag == null) {
       return resolveSimpleBlockState(name);
     }
@@ -1182,10 +1106,7 @@ final class ChunkCodec {
       return null;
     }
     BlockState state = resolveSimpleBlockState(name);
-    if (state == null) {
-      return null;
-    }
-    if (props.isEmpty()) {
+    if (state == null || props.isEmpty()) {
       return state;
     }
     StateDefinition<Block, BlockState> def = state.getBlock().getStateDefinition();
@@ -1235,7 +1156,7 @@ final class ChunkCodec {
     if (biomesTag.get("palette") instanceof ListTag paletteTag) {
       int size = paletteTag.size();
       if (size == 1 && !biomesTag.contains("data")) {
-        Holder<Biome> holder = resolveBiomeHolder(paletteTag.getString(0).orElse(""), biomeRegistry, cache);
+        Holder<Biome> holder = paletteTag.get(0) instanceof StringTag st ? resolveBiomeHolder(st.value(), biomeRegistry, cache) : null;
         if (holder != null) {
           return new PalettedContainer<>(holder, factory.biomeStrategy());
         }
@@ -1243,7 +1164,7 @@ final class ChunkCodec {
         List<Holder<Biome>> entries = new ArrayList<>(size);
         boolean ok = true;
         for (int i = 0; i < size; i++) {
-          Holder<Biome> holder = resolveBiomeHolder(paletteTag.getString(i).orElse(""), biomeRegistry, cache);
+          Holder<Biome> holder = paletteTag.get(i) instanceof StringTag st ? resolveBiomeHolder(st.value(), biomeRegistry, cache) : null;
           if (holder == null) {
             ok = false;
             break;
@@ -1303,59 +1224,13 @@ final class ChunkCodec {
     if (blockEntities == null || blockEntities.isEmpty()) {
       return List.of();
     }
-    BeRules rules = beRules();
-    Map<String, BeRule> rulesByName = rules.byName();
-    Reference2ByteOpenHashMap<BlockEntityType<?>> flagsByType = rules.byType();
-    int minSection = level.getMinSectionY();
     List<EntityRecord> entities = new ArrayList<>();
+    BeRules rules = beRules();
+    int minSection = level.getMinSectionY();
     for (int idx = 0, len = blockEntities.size(); idx < len; idx++) {
-      var opt = blockEntities.getCompound(idx);
-      if (opt.isEmpty()) {
-        continue;
-      }
-      CompoundTag beTag = opt.get();
-      BeRule rule = rulesByName.get(beTag.getStringOr("id", ""));
-      if (rule != null && stripContainers && (rule.flags() & BE_FLAG_LOGIC) != 0) {
-        stripped[0] = true;
-        continue;
-      }
-      int bx = beTag.getIntOr("x", Integer.MIN_VALUE);
-      int by = beTag.getIntOr("y", Integer.MIN_VALUE);
-      int bz = beTag.getIntOr("z", Integer.MIN_VALUE);
-      int sectionIndex = (by >> 4) - minSection;
-      if (sectionIndex < 0 || sectionIndex >= sections.length
-        || (bx >> 4) != chunkX || (bz >> 4) != chunkZ) {
-        continue;
-      }
-      if (!shellResult.keepBlock(bx, by, bz)) {
-        stripped[0] = true;
-        continue;
-      }
-      var state = sections[sectionIndex].getBlockState(bx & 15, by & 15, bz & 15);
-      if (!state.hasBlockEntity()) {
-        continue;
-      }
-      if (rule != null && (rule.flags() & BE_FLAG_NO_TAG) != 0) {
-        if (rule.type().isValid(state)) {
-          entities.add(new EntityRecord(new BlockPos(bx, by, bz), rule.type(), null));
-        }
-        continue;
-      }
-      BlockPos pos = new BlockPos(bx, by, bz);
-      BlockEntity entity = BlockEntityAccess.load(pos, state, beTag, level.registryAccess());
-      if (entity != null && entity.isValidBlockState(state)) {
-        BlockEntityType<?> loadedType = entity.getType();
-        byte loadedFlags = flagsByType.getByte(loadedType);
-        if (stripContainers && (loadedFlags & BE_FLAG_LOGIC) != 0) {
-          stripped[0] = true;
-          continue;
-        }
-        if ((loadedFlags & BE_FLAG_NO_TAG) != 0) {
-          entities.add(new EntityRecord(pos, loadedType, null));
-          continue;
-        }
-        CompoundTag update = entity.sanitizeSentNbt(BlockEntityAccess.updateTag(entity, level.registryAccess()));
-        entities.add(new EntityRecord(pos, loadedType, update.isEmpty() ? null : update));
+      CompoundTag beTag = blockEntities.getCompound(idx).orElse(null);
+      if (beTag != null) {
+        addDiskBlockEntity(level, chunkX, chunkZ, minSection, beTag, sections, shellResult, stripContainers, stripped, rules, entities);
       }
     }
     return entities;
@@ -1367,59 +1242,62 @@ final class ChunkCodec {
     if (list.isEmpty()) {
       return List.of();
     }
+    List<EntityRecord> entities = new ArrayList<>();
     BeRules rules = beRules();
-    Map<String, BeRule> rulesByName = rules.byName();
-    Reference2ByteOpenHashMap<BlockEntityType<?>> flagsByType = rules.byType();
     int chunkX = PacketAccess.x(data.chunkPos());
     int chunkZ = PacketAccess.z(data.chunkPos());
     int minSection = level.getMinSectionY();
-    List<EntityRecord> entities = new ArrayList<>();
     for (CompoundTag tag : list) {
-      BeRule rule = rulesByName.get(tag.getStringOr("id", ""));
-      if (rule != null && stripContainers && (rule.flags() & BE_FLAG_LOGIC) != 0) {
-        stripped[0] = true;
-        continue;
-      }
-      int bx = tag.getIntOr("x", Integer.MIN_VALUE);
-      int by = tag.getIntOr("y", Integer.MIN_VALUE);
-      int bz = tag.getIntOr("z", Integer.MIN_VALUE);
-      int sectionIndex = (by >> 4) - minSection;
-      if (sectionIndex < 0 || sectionIndex >= sections.length
-        || (bx >> 4) != chunkX || (bz >> 4) != chunkZ) {
-        continue;
-      }
-      if (!shellResult.keepBlock(bx, by, bz)) {
-        stripped[0] = true;
-        continue;
-      }
-      var state = sections[sectionIndex].getBlockState(bx & 15, by & 15, bz & 15);
-      if (!state.hasBlockEntity()) {
-        continue;
-      }
-      if (rule != null && (rule.flags() & BE_FLAG_NO_TAG) != 0) {
-        if (rule.type().isValid(state)) {
-          entities.add(new EntityRecord(new BlockPos(bx, by, bz), rule.type(), null));
-        }
-        continue;
-      }
-      BlockPos pos = new BlockPos(bx, by, bz);
-      BlockEntity entity = BlockEntityAccess.load(pos, state, tag, level.registryAccess());
-      if (entity != null && entity.isValidBlockState(state)) {
-        BlockEntityType<?> loadedType = entity.getType();
-        byte loadedFlags = flagsByType.getByte(loadedType);
-        if (stripContainers && (loadedFlags & BE_FLAG_LOGIC) != 0) {
-          stripped[0] = true;
-          continue;
-        }
-        if ((loadedFlags & BE_FLAG_NO_TAG) != 0) {
-          entities.add(new EntityRecord(pos, loadedType, null));
-          continue;
-        }
-        CompoundTag update = entity.sanitizeSentNbt(BlockEntityAccess.updateTag(entity, level.registryAccess()));
-        entities.add(new EntityRecord(pos, loadedType, update.isEmpty() ? null : update));
-      }
+      addDiskBlockEntity(level, chunkX, chunkZ, minSection, tag, sections, shellResult, stripContainers, stripped, rules, entities);
     }
     return entities;
+  }
+
+  private static void addDiskBlockEntity(ServerLevel level, int chunkX, int chunkZ, int minSection, CompoundTag beTag,
+    LevelChunkSection[] sections, ChunkShell.Result shellResult, boolean stripContainers, boolean[] stripped,
+    BeRules rules, List<EntityRecord> entities) {
+    BeRule rule = rules.byName().get(beTag.getStringOr("id", ""));
+    if (rule != null && stripContainers && (rule.flags() & BE_FLAG_LOGIC) != 0) {
+      stripped[0] = true;
+      return;
+    }
+    int bx = beTag.getIntOr("x", Integer.MIN_VALUE);
+    int by = beTag.getIntOr("y", Integer.MIN_VALUE);
+    int bz = beTag.getIntOr("z", Integer.MIN_VALUE);
+    int sectionIndex = (by >> 4) - minSection;
+    if (sectionIndex < 0 || sectionIndex >= sections.length || (bx >> 4) != chunkX || (bz >> 4) != chunkZ) {
+      return;
+    }
+    if (!shellResult.keepBlock(bx, by, bz)) {
+      stripped[0] = true;
+      return;
+    }
+    var state = sections[sectionIndex].getBlockState(bx & 15, by & 15, bz & 15);
+    if (!state.hasBlockEntity()) {
+      return;
+    }
+    if (rule != null && (rule.flags() & BE_FLAG_NO_TAG) != 0) {
+      if (rule.type().isValid(state)) {
+        entities.add(new EntityRecord(new BlockPos(bx, by, bz), rule.type(), null));
+      }
+      return;
+    }
+    BlockPos pos = new BlockPos(bx, by, bz);
+    BlockEntity entity = BlockEntityAccess.load(pos, state, beTag, level.registryAccess());
+    if (entity != null && entity.isValidBlockState(state)) {
+      BlockEntityType<?> loadedType = entity.getType();
+      byte loadedFlags = rules.byType().getByte(loadedType);
+      if (stripContainers && (loadedFlags & BE_FLAG_LOGIC) != 0) {
+        stripped[0] = true;
+        return;
+      }
+      if ((loadedFlags & BE_FLAG_NO_TAG) != 0) {
+        entities.add(new EntityRecord(pos, loadedType, null));
+        return;
+      }
+      CompoundTag update = entity.sanitizeSentNbt(BlockEntityAccess.updateTag(entity, level.registryAccess()));
+      entities.add(new EntityRecord(pos, loadedType, update.isEmpty() ? null : update));
+    }
   }
 
   private static void writeBlockEntities(RegistryFriendlyByteBuf output, List<EntityRecord> entities) {

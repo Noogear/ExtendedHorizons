@@ -29,13 +29,8 @@ public final class LightPacketAccess {
     }
   };
   private static final LightPacketFactory PACKET_FACTORY = resolvePacketFactory();
-  private static final boolean COPIES_DATA = PACKET_FACTORY == FALLBACK_FACTORY;
 
   private LightPacketAccess() {}
-
-  public static boolean copiesData() {
-    return COPIES_DATA;
-  }
 
   public static ClientboundLightUpdatePacket packet(int x, int z, ClientboundLightUpdatePacketData data) {
     return PACKET_FACTORY.create(x, z, data);

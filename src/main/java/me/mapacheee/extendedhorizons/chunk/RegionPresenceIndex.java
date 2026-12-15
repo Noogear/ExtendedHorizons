@@ -10,7 +10,8 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.Arrays;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -27,6 +28,8 @@ final class RegionPresenceIndex {
 
   private static final long TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
   private static final int HEADER_BYTES = 4096;
+  private static final long[] EMPTY_MASK = new long[16];
+  private static final VarHandle LONG_ARRAY = MethodHandles.arrayElementVarHandle(long[].class);
 
   private final Path regionDir;
   private final ConcurrentHashMap<Long, Entry> regions = new ConcurrentHashMap<>();
@@ -68,11 +71,7 @@ final class RegionPresenceIndex {
         try {
           Path file = this.regionDir.resolve("r." + rx + "." + rz + ".mca");
           long[] presentMask = readHeaderMask(file);
-          if (presentMask == null) {
-            Arrays.fill(entry.headerPresent, 0L);
-          } else {
-            System.arraycopy(presentMask, 0, entry.headerPresent, 0, 16);
-          }
+          entry.headerPresent = presentMask != null ? presentMask : EMPTY_MASK;
           entry.probedAt = System.nanoTime();
           entry.headerKnown = true;
         } finally {
@@ -92,15 +91,19 @@ final class RegionPresenceIndex {
     long bit = 1L << (localIdx & 63);
     synchronized (entry) {
       if (now - entry.windowStart >= TTL_NANOS) {
-        System.arraycopy(entry.observed, 0, entry.previous, 0, 16);
-        Arrays.fill(entry.observed, 0L);
+        entry.previous = entry.observed;
+        entry.observed = new long[16];
         entry.windowStart = now;
       }
+      long[] obs = entry.observed;
       if (present) {
-        entry.observed[word] |= bit;
+        LONG_ARRAY.setRelease(obs, word, obs[word] | bit);
       } else {
-        entry.observed[word] &= ~bit;
-        entry.previous[word] &= ~bit;
+        LONG_ARRAY.setRelease(obs, word, obs[word] & ~bit);
+        long[] prev = entry.previous;
+        if (prev != EMPTY_MASK) {
+          LONG_ARRAY.setRelease(prev, word, prev[word] & ~bit);
+        }
       }
     }
   }
@@ -133,9 +136,9 @@ final class RegionPresenceIndex {
   }
 
   private static final class Entry {
-    final long[] headerPresent = new long[16];
-    final long[] observed = new long[16];
-    final long[] previous = new long[16];
+    volatile long[] headerPresent = EMPTY_MASK;
+    volatile long[] observed = new long[16];
+    volatile long[] previous = EMPTY_MASK;
     final AtomicBoolean probing = new AtomicBoolean();
     volatile boolean headerKnown;
     volatile long probedAt;
@@ -148,7 +151,8 @@ final class RegionPresenceIndex {
     boolean observed(int idx) {
       int w = idx >>> 6;
       long bit = 1L << (idx & 63);
-      return (this.observed[w] & bit) != 0 || (this.previous[w] & bit) != 0;
+      return (((long) LONG_ARRAY.getOpaque(this.observed, w) & bit) != 0)
+        || (((long) LONG_ARRAY.getOpaque(this.previous, w) & bit) != 0);
     }
   }
 }

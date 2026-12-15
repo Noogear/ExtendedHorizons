@@ -16,7 +16,6 @@ import me.mapacheee.extendedhorizons.chunk.ChunkSource;
 import me.mapacheee.extendedhorizons.config.Config;
 import me.mapacheee.extendedhorizons.hooks.BedrockPlayers;
 import org.bukkit.World;
-import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
@@ -279,108 +278,83 @@ public final class ViewService implements ExtendedHorizonsApi {
     this.blockChanged(block.getWorld(), block.getX(), block.getZ());
   }
 
-  void blocksChanged(World world, List<Block> blocks) {
-    if (blocks.isEmpty()) {
-      return;
-    }
+  private ChunkSource activeUpdateSource(World world) {
     ChunkSource current = this.source;
     Config config = this.settings;
-    if (current == null || config == null || !config.chunkUpdates().enabled() || config.disabledWorlds().contains(world.getName())) {
+    return current != null && config != null && config.chunkUpdates().enabled()
+      && !config.disabledWorlds().contains(world.getName()) ? current : null;
+  }
+
+  void blocksChanged(World world, List<Block> blocks) {
+    ChunkSource current = blocks.isEmpty() ? null : this.activeUpdateSource(world);
+    if (current == null) {
       return;
     }
     LongOpenHashSet seen = null;
     long firstKey = Long.MIN_VALUE;
     for (int i = 0, len = blocks.size(); i < len; i++) {
       Block b = blocks.get(i);
-      int bx = b.getX();
-      int bz = b.getZ();
-      int cx = bx >> 4;
-      int cz = bz >> 4;
-      int edgeX = (bx & 15) == 0 ? -1 : (bx & 15) == 15 ? 1 : 0;
-      int edgeZ = (bz & 15) == 0 ? -1 : (bz & 15) == 15 ? 1 : 0;
-      long key = PacketAccess.chunkKey(cx, cz);
-      if (seen == null && edgeX == 0 && edgeZ == 0) {
-        if (firstKey == Long.MIN_VALUE) {
-          firstKey = key;
-          this.refreshChunk(current, world, cx, cz);
-          continue;
-        }
-        if (key == firstKey) {
-          continue;
-        }
-        seen = new LongOpenHashSet();
-        seen.add(firstKey);
-      } else if (seen == null) {
-        seen = new LongOpenHashSet();
-        if (firstKey != Long.MIN_VALUE) {
-          seen.add(firstKey);
-        }
-      }
-      if (seen.add(key)) {
-        this.refreshChunk(current, world, cx, cz);
-      }
-      if (edgeX != 0 && seen.add(PacketAccess.chunkKey(cx + edgeX, cz))) {
-        this.refreshChunk(current, world, cx + edgeX, cz);
-      }
-      if (edgeZ != 0 && seen.add(PacketAccess.chunkKey(cx, cz + edgeZ))) {
-        this.refreshChunk(current, world, cx, cz + edgeZ);
+      seen = this.refreshBatchPos(current, world, b.getX(), b.getZ(), firstKey, seen);
+      if (firstKey == Long.MIN_VALUE) {
+        firstKey = PacketAccess.chunkKey(b.getX() >> 4, b.getZ() >> 4);
       }
     }
   }
 
   void statesChanged(World world, List<BlockState> states) {
-    if (states.isEmpty()) {
-      return;
-    }
-    ChunkSource current = this.source;
-    Config config = this.settings;
-    if (current == null || config == null || !config.chunkUpdates().enabled() || config.disabledWorlds().contains(world.getName())) {
+    ChunkSource current = states.isEmpty() ? null : this.activeUpdateSource(world);
+    if (current == null) {
       return;
     }
     LongOpenHashSet seen = null;
     long firstKey = Long.MIN_VALUE;
     for (int i = 0, len = states.size(); i < len; i++) {
       BlockState s = states.get(i);
-      int bx = s.getX();
-      int bz = s.getZ();
-      int cx = bx >> 4;
-      int cz = bz >> 4;
-      int edgeX = (bx & 15) == 0 ? -1 : (bx & 15) == 15 ? 1 : 0;
-      int edgeZ = (bz & 15) == 0 ? -1 : (bz & 15) == 15 ? 1 : 0;
-      long key = PacketAccess.chunkKey(cx, cz);
-      if (seen == null && edgeX == 0 && edgeZ == 0) {
-        if (firstKey == Long.MIN_VALUE) {
-          firstKey = key;
-          this.refreshChunk(current, world, cx, cz);
-          continue;
-        }
-        if (key == firstKey) {
-          continue;
-        }
-        seen = new LongOpenHashSet();
-        seen.add(firstKey);
-      } else if (seen == null) {
-        seen = new LongOpenHashSet();
-        if (firstKey != Long.MIN_VALUE) {
-          seen.add(firstKey);
-        }
-      }
-      if (seen.add(key)) {
-        this.refreshChunk(current, world, cx, cz);
-      }
-      if (edgeX != 0 && seen.add(PacketAccess.chunkKey(cx + edgeX, cz))) {
-        this.refreshChunk(current, world, cx + edgeX, cz);
-      }
-      if (edgeZ != 0 && seen.add(PacketAccess.chunkKey(cx, cz + edgeZ))) {
-        this.refreshChunk(current, world, cx, cz + edgeZ);
+      seen = this.refreshBatchPos(current, world, s.getX(), s.getZ(), firstKey, seen);
+      if (firstKey == Long.MIN_VALUE) {
+        firstKey = PacketAccess.chunkKey(s.getX() >> 4, s.getZ() >> 4);
       }
     }
   }
 
+  private LongOpenHashSet refreshBatchPos(ChunkSource current, World world, int bx, int bz, long firstKey, LongOpenHashSet seen) {
+    int cx = bx >> 4;
+    int cz = bz >> 4;
+    int edgeX = (bx & 15) == 0 ? -1 : (bx & 15) == 15 ? 1 : 0;
+    int edgeZ = (bz & 15) == 0 ? -1 : (bz & 15) == 15 ? 1 : 0;
+    long key = PacketAccess.chunkKey(cx, cz);
+    if (seen == null && edgeX == 0 && edgeZ == 0) {
+      if (firstKey == Long.MIN_VALUE) {
+        this.refreshChunk(current, world, cx, cz);
+      } else if (key != firstKey) {
+        seen = new LongOpenHashSet();
+        seen.add(firstKey);
+        seen.add(key);
+        this.refreshChunk(current, world, cx, cz);
+      }
+      return seen;
+    }
+    if (seen == null) {
+      seen = new LongOpenHashSet();
+      if (firstKey != Long.MIN_VALUE) {
+        seen.add(firstKey);
+      }
+    }
+    if (seen.add(key)) {
+      this.refreshChunk(current, world, cx, cz);
+    }
+    if (edgeX != 0 && seen.add(PacketAccess.chunkKey(cx + edgeX, cz))) {
+      this.refreshChunk(current, world, cx + edgeX, cz);
+    }
+    if (edgeZ != 0 && seen.add(PacketAccess.chunkKey(cx, cz + edgeZ))) {
+      this.refreshChunk(current, world, cx, cz + edgeZ);
+    }
+    return seen;
+  }
+
   void blockChanged(World world, int blockX, int blockZ) {
-    ChunkSource current = this.source;
-    Config config = this.settings;
-    if (current == null || config == null || !config.chunkUpdates().enabled() || config.disabledWorlds().contains(world.getName())) {
+    ChunkSource current = this.activeUpdateSource(world);
+    if (current == null) {
       return;
     }
     int x = blockX >> 4;

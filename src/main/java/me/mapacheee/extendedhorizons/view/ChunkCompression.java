@@ -31,6 +31,7 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.function.BiPredicate;
 
 final class ChunkCompression extends ChannelOutboundHandlerAdapter {
 
@@ -313,34 +314,36 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
   }
 
   private boolean canBypassPrepender(ChannelHandlerContext ctx, ChannelHandlerContext prep, ChannelHandlerContext after) {
+    return walkBetween(ctx, prep, after, (name, handler) ->
+      !(handler instanceof ChannelOutboundHandler) || handler == this.capture || handler == this);
+  }
+
+  private static boolean walkBetween(ChannelHandlerContext ctx, ChannelHandlerContext from, ChannelHandlerContext to,
+    BiPredicate<String, Object> allow) {
     VarHandle nextHandle = PipelineWalk.NEXT;
-    if (nextHandle != null && PipelineWalk.CONTEXT_CLASS.isInstance(prep)) {
-      for (Object node = nextHandle.getVolatile(prep); node != null; node = nextHandle.getVolatile(node)) {
-        if (node == after) {
+    if (nextHandle != null && PipelineWalk.CONTEXT_CLASS.isInstance(from)) {
+      for (Object node = nextHandle.getVolatile(from); node != null; node = nextHandle.getVolatile(node)) {
+        if (node == to) {
           return true;
         }
         ChannelHandlerContext current = (ChannelHandlerContext) node;
-        var handler = current.handler();
-        if (handler instanceof ChannelOutboundHandler && handler != this.capture && handler != this) {
+        if (!allow.test(current.name(), current.handler())) {
           return false;
         }
       }
       return false;
     }
-    boolean pastPrep = false;
+    boolean started = false;
     for (var entry : ctx.pipeline()) {
       var handler = entry.getValue();
-      if (!pastPrep) {
-        if (handler == prep.handler()) {
-          pastPrep = true;
+      if (!started) {
+        if (handler == from.handler()) {
+          started = true;
         }
-      } else {
-        if (handler == after.handler()) {
-          return true;
-        }
-        if (handler instanceof ChannelOutboundHandler && handler != this.capture && handler != this) {
-          return false;
-        }
+      } else if (handler == to.handler()) {
+        return true;
+      } else if (!allow.test(entry.getKey(), handler)) {
+        return false;
       }
     }
     return false;
@@ -400,89 +403,18 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
   }
 
   boolean canonicalOrder(ChannelHandlerContext ctx, ChannelHandlerContext compressor, ChannelHandlerContext encoder) {
-    VarHandle nextHandle = PipelineWalk.NEXT;
-    if (nextHandle != null && PipelineWalk.CONTEXT_CLASS.isInstance(compressor)) {
-      Object node = nextHandle.getVolatile(compressor);
-      if (node == null || ((ChannelHandlerContext) node).handler() != this) {
-        return false;
-      }
-      node = nextHandle.getVolatile(node);
-      if (node != encoder) {
-        return false;
-      }
-      for (node = nextHandle.getVolatile(node); node != null; node = nextHandle.getVolatile(node)) {
-        if (node == ctx) {
-          return true;
-        }
-        ChannelHandlerContext current = (ChannelHandlerContext) node;
-        var handler = current.handler();
-        if (handler == null || !isAllowedBetweenEncoderAndStream(current.name(), handler)) {
-          return false;
-        }
-      }
+    ChannelHandlerContext selfCtx = ctx.pipeline().context(this);
+    if (selfCtx == null
+      || !walkBetween(ctx, compressor, selfCtx, (n, h) -> false)
+      || !walkBetween(ctx, selfCtx, encoder, (n, h) -> false)) {
       return false;
     }
-    int stage = 0;
-    for (var entry : ctx.pipeline()) {
-      var handler = entry.getValue();
-      if (stage == 0) {
-        if (handler == compressor.handler()) {
-          stage = 1;
-        }
-      } else if (stage == 1) {
-        if (handler != this) {
-          return false;
-        }
-        stage = 2;
-      } else if (stage == 2) {
-        if (handler != encoder.handler()) {
-          return false;
-        }
-        stage = 3;
-      } else {
-        if (handler == ctx.handler()) {
-          return true;
-        }
-        if (handler == null || !isAllowedBetweenEncoderAndStream(entry.getKey(), handler)) {
-          return false;
-        }
-      }
-    }
-    return false;
+    return this.canonicalNoCompress(ctx, encoder);
   }
 
   private boolean canonicalNoCompress(ChannelHandlerContext ctx, ChannelHandlerContext encoder) {
-    VarHandle nextHandle = PipelineWalk.NEXT;
-    if (nextHandle != null && PipelineWalk.CONTEXT_CLASS.isInstance(encoder)) {
-      for (Object node = nextHandle.getVolatile(encoder); node != null; node = nextHandle.getVolatile(node)) {
-        if (node == ctx) {
-          return true;
-        }
-        ChannelHandlerContext current = (ChannelHandlerContext) node;
-        var handler = current.handler();
-        if (handler == null || !isAllowedBetweenEncoderAndStream(current.name(), handler)) {
-          return false;
-        }
-      }
-      return false;
-    }
-    boolean pastEncoder = false;
-    for (var entry : ctx.pipeline()) {
-      var handler = entry.getValue();
-      if (!pastEncoder) {
-        if (handler == encoder.handler()) {
-          pastEncoder = true;
-        }
-      } else {
-        if (handler == ctx.handler()) {
-          return true;
-        }
-        if (handler == null || !isAllowedBetweenEncoderAndStream(entry.getKey(), handler)) {
-          return false;
-        }
-      }
-    }
-    return false;
+    return walkBetween(ctx, encoder, ctx, (name, handler) ->
+      handler != null && isAllowedBetweenEncoderAndStream(name, handler));
   }
 
   private static boolean isAllowedBetweenEncoderAndStream(String name, Object handler) {
@@ -498,37 +430,19 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
       ctx.write(message, promise);
       return;
     }
+    int threshold;
     if (this.rawMode) {
-      CompressionCache.Lookup lookup = this.cache.lookup(source, -1);
-      this.packetId = packetId(source);
-      CompressionCache.Alias alias = this.sharedPacket != null
-        ? this.cache.remember(this.sharedPacket, this.packetId, lookup)
-        : null;
-      if (this.deduplicate && this.duplicate(this.position, lookup)) {
-        source.release();
-        this.suppress(promise);
+      threshold = -1;
+    } else {
+      ChannelHandlerContext comp = this.compressor;
+      CompressionEncoder ce = this.compressionHandler;
+      if (comp == null || comp.isRemoved() || ce == null) {
+        ctx.write(message, promise);
         return;
       }
-      promise = this.track(this.position, lookup, promise);
-      if (promise == this.measuredWrite) {
-        this.measuredBytes = framedSize(source.readableBytes());
-      }
-      if (lookup.hit()) {
-        source.release();
-        this.writeCached(this.writeTarget, lookup, promise);
-        return;
-      }
-      this.cache.store(lookup, source, alias);
-      ctx.write(message, promise);
-      return;
+      threshold = ce.getThreshold();
     }
-    ChannelHandlerContext comp = this.compressor;
-    CompressionEncoder ce = this.compressionHandler;
-    if (comp == null || comp.isRemoved() || ce == null) {
-      ctx.write(message, promise);
-      return;
-    }
-    CompressionCache.Lookup lookup = this.cache.lookup(source, ce.getThreshold());
+    CompressionCache.Lookup lookup = this.cache.lookup(source, threshold);
     this.packetId = packetId(source);
     CompressionCache.Alias alias = this.sharedPacket != null
       ? this.cache.remember(this.sharedPacket, this.packetId, lookup)
@@ -542,6 +456,14 @@ final class ChunkCompression extends ChannelOutboundHandlerAdapter {
     if (lookup.hit()) {
       source.release();
       this.writeCached(this.writeTarget, lookup, promise);
+      return;
+    }
+    if (this.rawMode) {
+      if (promise == this.measuredWrite) {
+        this.measuredBytes = framedSize(source.readableBytes());
+      }
+      this.cache.store(lookup, source, alias);
+      ctx.write(message, promise);
       return;
     }
     CompressionCache.Lookup previous = this.pending;

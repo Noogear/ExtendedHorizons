@@ -22,6 +22,7 @@ far-players:
   enabled: true
   max-per-viewer: 20
   update-ticks: 3
+  slow-sample-ticks: 40
   equipment: true
   actions: true
 

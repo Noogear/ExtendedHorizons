@@ -7,7 +7,6 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.MapMaker;
 import me.mapacheee.extendedhorizons.config.Config;
-import me.mapacheee.extendedhorizons.compat.LightPacketAccess;
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
@@ -49,7 +48,6 @@ public final class ChunkSource implements AutoCloseable {
   private final long maxCacheBytes;
   private final long ttlNanos;
   private final ConcurrentHashMap<UUID, ChunkCache[]> worldCaches = new ConcurrentHashMap<>();
-  private final AtomicLong cacheEntryCount = new AtomicLong();
   private final ConcurrentHashMap<Key, Job> pending = new ConcurrentHashMap<>();
   private final Map<Key, ChunkData.Revision> revisions;
   private final Cache<ChunkData.Signature, ChunkData> updateBaselines;
@@ -67,7 +65,6 @@ public final class ChunkSource implements AutoCloseable {
   private final LongAdder unavailable = new LongAdder();
   private final LongAdder failures = new LongAdder();
   private final LongAdder throttled = new LongAdder();
-  private final LongAdder cacheBytes = new LongAdder();
   private final AtomicLong nextWarning = new AtomicLong();
   private final AtomicInteger active = new AtomicInteger();
   private volatile boolean closed;
@@ -580,10 +577,7 @@ public final class ChunkSource implements AutoCloseable {
     ChunkCache cache = this.chunkCache(job.key.world(), job.key.shelled());
     long posKey = PacketAccess.chunkKey(job.key.x(), job.key.z());
     if (weight <= this.maxCacheBytes) {
-      cache.put(posKey, data, weight, System.nanoTime() + duration, delta -> {
-        this.cacheBytes.add(delta);
-        this.cacheEntryCount.addAndGet(delta > 0 ? 1 : -1);
-      });
+      cache.put(posKey, data, weight, System.nanoTime() + duration);
     } else {
       cache.remove(posKey);
     }
@@ -647,9 +641,15 @@ public final class ChunkSource implements AutoCloseable {
   }
 
   public Map<String, Long> stats() {
+    long totalBytes = 0L;
+    long totalEntries = 0L;
+    for (ChunkCache[] pair : this.worldCaches.values()) {
+      totalBytes += pair[0].bytes() + pair[1].bytes();
+      totalEntries += pair[0].size() + pair[1].size();
+    }
     var stats = new HashMap<>(Map.ofEntries(
-      Map.entry("cacheBytes", Math.max(0L, this.cacheBytes.sum())),
-      Map.entry("cacheEntries", Math.max(0L, this.cacheEntryCount.get())),
+      Map.entry("cacheBytes", Math.max(0L, totalBytes)),
+      Map.entry("cacheEntries", Math.max(0L, totalEntries)),
       Map.entry("cacheHits", this.hits.sum()),
       Map.entry("sharedReads", this.shared.sum()),
       Map.entry("diskReads", this.reads.sum()),
@@ -672,7 +672,6 @@ public final class ChunkSource implements AutoCloseable {
       this.closed = true;
       this.worldCaches.values().forEach(pair -> { pair[0].clear(); pair[1].clear(); });
       this.worldCaches.clear();
-      this.cacheBytes.reset();
       jobs = this.pending.values().toArray(Job[]::new);
     }
     for (Job job : jobs) {
@@ -693,13 +692,6 @@ public final class ChunkSource implements AutoCloseable {
   }
 
   private record Key(UUID world, int x, int z, boolean shelled) {
-  }
-
-  private record Entry(ChunkData data, long expires) {
-    private int weight() {
-      return this.data == null ? 128 : this.data.bytes() + 1024
-        + (this.data.signature() != null && LightPacketAccess.copiesData() ? this.data.signature().lightBytes() : 0);
-    }
   }
 
   private static final class Job {

@@ -179,10 +179,12 @@ final class CompressionCache {
       crc.update(tmp, half, length - half);
       h2 = crc.getValue();
     }
-    // Mix first/last 8 bytes into upper 32 bits for extra collision resistance at zero cost
+    // Mix full 64-bit head/tail into lower 32 bits alongside dual-half CRC32C at zero extra cost
     long head = length >= 8 ? source.getLongLE(readerIndex) : length;
     long tail = length >= 16 ? source.getLongLE(readerIndex + length - 8) : ~length;
-    return new Key(threshold, length, (h1 << 32) | (head & 0xffffffffL), (h2 << 32) | (tail & 0xffffffffL));
+    long headMix = (head ^ (head >>> 32)) & 0xffffffffL;
+    long tailMix = (tail ^ (tail >>> 32)) & 0xffffffffL;
+    return new Key(threshold, length, (h1 << 32) | headMix, (h2 << 32) | tailMix);
   }
 
   private static final class Stripe {
@@ -198,17 +200,7 @@ final class CompressionCache {
     }
 
     Node getNode(Key key) {
-      long stamp = this.lock.tryOptimisticRead();
-      if (stamp != 0L) {
-        Node node = this.map.get(key);
-        if (this.lock.validate(stamp)) {
-          if (node != null && !node.referenced) {
-            node.referenced = true;
-          }
-          return node;
-        }
-      }
-      stamp = this.lock.readLock();
+      long stamp = this.lock.readLock();
       try {
         Node node = this.map.get(key);
         if (node != null && !node.referenced) {

@@ -127,10 +127,6 @@ final class ChunkShell {
     BlockState lowerFiller, Scratch scratch) {
   }
 
-  static boolean supported(ServerLevel level) {
-    return level != null;
-  }
-
   /**
    * Opportunistically captures 1-block open border masks of already-loaded, region-owned
    * cardinal neighbors on the owning region thread so off-thread encoding has exact cross-chunk
@@ -197,11 +193,6 @@ final class ChunkShell {
   }
 
   static Result apply(ServerLevel level, LevelChunkSection[] sections, DataLayer[] skyLight,
-    DataLayer[] blockLight, NeighborBorders borders) {
-    return apply(level, sections, skyLight, blockLight, borders, null);
-  }
-
-  static Result apply(ServerLevel level, LevelChunkSection[] sections, DataLayer[] skyLight,
     DataLayer[] blockLight, NeighborBorders borders, ChunkMask mask) {
     return apply(level, sections, skyLight, blockLight, borders, mask, null, null, 0, 0);
   }
@@ -209,10 +200,9 @@ final class ChunkShell {
   static Result apply(ServerLevel level, LevelChunkSection[] sections, DataLayer[] skyLight,
     DataLayer[] blockLight, NeighborBorders borders, ChunkMask mask,
     DiskBorderCache diskBorders, java.util.UUID worldId, int cx, int cz) {
-    if (!supported(level) || sections.length == 0) {
-      return Result.NONE;
-    }
-    return apply(Env.of(level), sections, skyLight, blockLight, borders, mask, diskBorders, worldId, cx, cz);
+    return level == null || sections.length == 0
+      ? Result.NONE
+      : apply(Env.of(level), sections, skyLight, blockLight, borders, mask, diskBorders, worldId, cx, cz);
   }
 
   static Result apply(Env env, LevelChunkSection[] sections, DataLayer[] skyLight,
