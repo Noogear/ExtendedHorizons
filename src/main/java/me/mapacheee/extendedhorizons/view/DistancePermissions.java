@@ -4,21 +4,26 @@ import me.mapacheee.extendedhorizons.config.Config;
 import me.mapacheee.extendedhorizons.hooks.LuckPermsHook;
 import org.bukkit.entity.Player;
 import org.bukkit.permissions.Permission;
+import org.bukkit.permissions.PermissionAttachmentInfo;
 import org.bukkit.permissions.PermissionDefault;
 import org.bukkit.plugin.Plugin;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 
 final class DistancePermissions implements AutoCloseable {
 
   private static final String[] NODES = new String[129];
+  private static final Map<String, Integer> NODE_TO_DISTANCE = new HashMap<>(128);
 
   static {
     for (int distance = 1; distance < NODES.length; distance++) {
       NODES[distance] = "extendedhorizons.max." + distance;
+      NODE_TO_DISTANCE.put(NODES[distance], distance);
     }
   }
 
@@ -73,13 +78,21 @@ final class DistancePermissions implements AutoCloseable {
   }
 
   int resolve(Player player) {
-    if (player.hasPermission("extendedhorizons.bypass")) {
+    if (player.hasPermission("extendedhorizons.bypass") || player.hasPermission("extendedhorizons.max.*")) {
       return this.settings.distance();
     }
-    for (int distance = NODES.length - 1; distance >= 1; distance--) {
-      if (player.hasPermission(NODES[distance])) {
-        return Math.max(2, Math.min(distance, this.settings.distance()));
+    int best = -1;
+    for (PermissionAttachmentInfo grant : player.getEffectivePermissions()) {
+      if (!grant.getValue()) {
+        continue;
       }
+      Integer value = NODE_TO_DISTANCE.get(grant.getPermission());
+      if (value != null && value > best) {
+        best = value;
+      }
+    }
+    if (best > 0) {
+      return Math.max(2, Math.min(best, this.settings.distance()));
     }
     int fallback = this.settings.distancePermissions().defaultDistance();
     return fallback == -1 ? this.settings.distance() : Math.min(fallback, this.settings.distance());

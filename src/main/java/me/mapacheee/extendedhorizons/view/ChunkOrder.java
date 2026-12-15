@@ -1,26 +1,31 @@
 package me.mapacheee.extendedhorizons.view;
 
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
+import net.minecraft.server.level.ChunkTrackingView;
+import net.minecraft.world.level.ChunkPos;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 public final class ChunkOrder {
 
-  private static final int MAX_RADIUS = 128;
-  private static final int MAX_CACHED_ORDERS = 32;
+  static final int MAX_RADIUS = 128;
+  private static final int MAX_MOVE_RADIUS = MAX_RADIUS + ChunkStream.RETAIN_MARGIN;
+  private static final int STEP_DIRECTIONS = 8;
   private static final int[] DIRECTION_X = {0, 1, 1, 0, -1, -1, -1, 0, 1};
   private static final int[] DIRECTION_Z = {0, 0, 1, 1, 1, 0, -1, -1, -1};
-  private static final int MAX_CACHED_MOVE_ORDERS = 64;
-  private static final Map<Integer, long[]> ORDERS = new LinkedHashMap<>(16, 0.75f, true);
-  private static final Map<Integer, long[]> MOVE_ORDERS = new LinkedHashMap<>(32, 0.75f, true);
+  private static final long[] EMPTY = new long[0];
+  private static final AtomicReferenceArray<long[]> ORDERS = new AtomicReferenceArray<>((MAX_RADIUS + 1) * 9);
+  private static final AtomicReferenceArray<long[]> MOVE_ORDERS =
+    new AtomicReferenceArray<>((MAX_MOVE_RADIUS + 1) * 2 * STEP_DIRECTIONS);
 
   private ChunkOrder() {
   }
 
-  public static synchronized long[] offsets(int radius, int direction) {
+  public static long[] offsets(int radius, int direction) {
     if (radius < 0 || radius > MAX_RADIUS || direction < 0 || direction > 8) {
       throw new IllegalArgumentException("Invalid chunk radius or direction");
     }
@@ -30,14 +35,15 @@ public final class ChunkOrder {
       return cached;
     }
 
-    int width = radius * 2 + 1;
-    Offset[] offsets = new Offset[width * width];
-    int index = 0;
+    List<Offset> list = new ArrayList<>((int) (Math.PI * (radius + 1.5) * (radius + 1.5)) + 16);
     for (int z = -radius; z <= radius; z++) {
       for (int x = -radius; x <= radius; x++) {
-        offsets[index++] = new Offset(x, z);
+        if (ChunkTrackingView.isWithinDistance(0, 0, radius, x, z, false)) {
+          list.add(new Offset(x, z));
+        }
       }
     }
+    Offset[] offsets = list.toArray(Offset[]::new);
     int directionX = DIRECTION_X[direction];
     int directionZ = DIRECTION_Z[direction];
     Comparator<Offset> order = Comparator.comparingInt(Offset::distanceSquared);
@@ -55,22 +61,66 @@ public final class ChunkOrder {
       Offset offset = offsets[i];
       result[i] = PacketAccess.chunkKey(offset.x, offset.z);
     }
-    if (ORDERS.size() >= MAX_CACHED_ORDERS) {
-      ORDERS.remove(ORDERS.keySet().iterator().next());
-    }
-    ORDERS.put(key, result);
-    return result;
+    return ORDERS.compareAndSet(key, null, result) ? result : ORDERS.get(key);
   }
 
-  public static synchronized long[] moveOffsets(int radius, int dx, int dz, boolean nativeDisk) {
-    int key = ((radius * 2 + (nativeDisk ? 1 : 0)) * 9) + ((dx + 1) * 3 + (dz + 1));
-    long[] cached = MOVE_ORDERS.get(key);
-    if (cached != null) {
-      return cached;
+  // Exact smallest integer radius R >= 0 such that x^2 + z^2 <= R^2 + R.
+  static int circleRing(int x, int z) {
+    long distSq = (long) x * x + (long) z * z;
+    int r = (int) Math.sqrt(distSq);
+    if (distSq > (long) r * r + r) {
+      r++;
     }
+    return r;
+  }
+
+  // Binary search: offsets are monotonic in circleRing (x^2 + z^2 <= r^2 + r) for all directions.
+  static int startCursor(long[] offsets, int innerRadius) {
+    if (innerRadius <= 0 || offsets == null || offsets.length == 0) {
+      return 0;
+    }
+    long maxDistSq = (long) innerRadius * innerRadius + innerRadius;
+    int lo = 0;
+    int hi = offsets.length;
+    while (lo < hi) {
+      int mid = (lo + hi) >>> 1;
+      long off = offsets[mid];
+      long x = ChunkPos.getX(off);
+      long z = ChunkPos.getZ(off);
+      if (x * x + z * z <= maxDistSq) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
+  private static int stepIndex(int dx, int dz) {
+    int raw = (dx + 1) * 3 + (dz + 1);
+    return raw > 4 ? raw - 1 : raw;
+  }
+
+  public static long[] moveOffsets(int radius, int dx, int dz, boolean nativeDisk) {
+    if (radius < 0) {
+      return EMPTY;
+    }
+    int step = stepIndex(dx, dz);
+    int key = ((radius * 2 + (nativeDisk ? 1 : 0)) * STEP_DIRECTIONS) + step;
+    if (radius <= MAX_MOVE_RADIUS) {
+      long[] cached = MOVE_ORDERS.get(key);
+      if (cached != null) {
+        return cached;
+      }
+      long[] result = computeMoveOffsets(radius, dx, dz, nativeDisk);
+      return MOVE_ORDERS.compareAndSet(key, null, result) ? result : MOVE_ORDERS.get(key);
+    }
+    return computeMoveOffsets(radius, dx, dz, nativeDisk);
+  }
+
+  private static long[] computeMoveOffsets(int radius, int dx, int dz, boolean nativeDisk) {
     int span = nativeDisk ? radius + 1 : radius;
-    java.util.List<Offset> list = new java.util.ArrayList<>(span * 4 + 4);
-    // Relative to 'from' = (0, 0), 'subtract' = (-dx, -dz)
+    List<Offset> list = new ArrayList<>(span * 4 + 4);
     for (int z = -span; z <= span; z++) {
       int width = ChunkPlan.extent(radius, z, nativeDisk);
       if (width < 0) {
@@ -102,10 +152,6 @@ public final class ChunkOrder {
       Offset o = list.get(i);
       result[i] = PacketAccess.chunkKey(o.x, o.z);
     }
-    if (MOVE_ORDERS.size() >= MAX_CACHED_MOVE_ORDERS) {
-      MOVE_ORDERS.remove(MOVE_ORDERS.keySet().iterator().next());
-    }
-    MOVE_ORDERS.put(key, result);
     return result;
   }
 
@@ -120,7 +166,7 @@ public final class ChunkOrder {
   private record Offset(int x, int z) {
 
     int ring() {
-      return Math.max(Math.abs(this.x), Math.abs(this.z));
+      return circleRing(this.x, this.z);
     }
 
     int distanceSquared() {

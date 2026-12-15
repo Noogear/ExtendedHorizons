@@ -4,14 +4,25 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
 
 public record ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes, Revision revision,
-  Signature signature, ClientboundLightUpdatePacket lightPacket, boolean modified, int surfaceMaxY) {
+  Signature signature, ClientboundLightUpdatePacket lightPacket, boolean modified, int surfaceMaxY,
+  EmptyChunkWire.Source emptyWire) {
+
+  public ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes, Revision revision,
+    Signature signature, ClientboundLightUpdatePacket lightPacket, boolean modified, int surfaceMaxY) {
+    this(packet, bytes, revision, signature, lightPacket, modified, surfaceMaxY, null);
+  }
 
   ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes) {
-    this(packet, bytes, null, null, null, false, Integer.MAX_VALUE);
+    this(packet, bytes, null, null, null, false, Integer.MAX_VALUE, null);
   }
 
   public ChunkData(ClientboundLevelChunkWithLightPacket packet, int bytes, Revision revision) {
-    this(packet, bytes, revision, null, null, false, Integer.MAX_VALUE);
+    this(packet, bytes, revision, null, null, false, Integer.MAX_VALUE, null);
+  }
+
+  public ChunkData withRevision(Revision revision) {
+    return new ChunkData(this.packet, this.bytes, revision, this.signature, this.lightPacket,
+      this.modified, this.surfaceMaxY, this.emptyWire);
   }
 
   public boolean current() {

@@ -90,8 +90,21 @@ final class ChunkPacer {
         this.window = Math.min(MAX_WINDOW, this.window + Math.max(2 * 1024, this.window / 4));
       }
     }
-    this.outstanding -= this.probeBytes;
+    this.outstanding = Math.max(0, this.outstanding - this.probeBytes);
     this.probeBytes = 0;
     return true;
+  }
+
+  void reset() {
+    this.window = 14 * 1024;
+    this.lastPacketBytes = 0;
+    this.outstanding = 0;
+    this.probeBytes = 0;
+    this.probeId = 0;
+    this.probeSentAt = 0;
+    this.minimumRtt = Long.MAX_VALUE;
+    this.nextProbe = 0;
+    this.fallback = false;
+    this.nextFallbackSend = 0;
   }
 }

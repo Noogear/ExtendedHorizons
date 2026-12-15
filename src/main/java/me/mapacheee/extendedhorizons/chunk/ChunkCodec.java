@@ -10,12 +10,38 @@ import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
 import com.google.common.collect.MapMaker;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.Unpooled;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.VarInt;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.StateDefinition;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.chunk.PalettedContainerRO;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
+import java.util.concurrent.ConcurrentHashMap;
+import it.unimi.dsi.fastutil.objects.Reference2ByteOpenHashMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.core.Holder;
+import net.minecraft.nbt.ByteArrayTag;
 import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.LongArrayTag;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
@@ -44,7 +70,6 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.function.Consumer;
 
 final class ChunkCodec {
 
@@ -58,6 +83,82 @@ final class ChunkCodec {
   private static final DataLayer EMPTY_LIGHT = new DataLayer();
   private static final DataLayer FULL_SKY_LIGHT = fullSkyLight();
   private static final Map<ServerLevel, EmptyTemplate[]> EMPTY_TEMPLATES = new MapMaker().weakKeys().makeMap();
+  // Verified in MC 26.3 bytecode: these block entity types inherit BlockEntity.getUpdateTag() (always empty {}).
+  // Skipping BlockEntity.loadStatic() avoids deserializing 27-slot container ItemStacks during offline disk reads.
+  private static final java.util.Set<String> NO_TAG_NAMES = java.util.Set.of(
+    "chest", "trapped_chest", "ender_chest", "shulker_box",
+    "enchanting_table", "bell", "end_portal", "daylight_detector"
+  );
+  private static final byte BE_FLAG_NO_TAG = 1;
+  private static final byte BE_FLAG_LOGIC = 2;
+
+  private record BeRule(BlockEntityType<?> type, byte flags) {
+  }
+
+  private record BeRules(Map<String, BeRule> byName, Reference2ByteOpenHashMap<BlockEntityType<?>> byType) {
+  }
+
+  private static volatile BeRules beRules;
+  private static final ConcurrentHashMap<String, BlockState> SIMPLE_BLOCK_STATES = new ConcurrentHashMap<>(128);
+  private static final Map<Registry<Biome>, ConcurrentHashMap<String, Holder<Biome>>> BIOME_HOLDER_CACHES =
+    new MapMaker().weakKeys().makeMap();
+  private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+  private static final MethodHandle CHUNK_PACKET_DATA_CTOR;
+  private static final MethodHandle BLOCK_ENTITY_INFO_CTOR;
+
+  static {
+    MethodHandle dataCtor = null;
+    MethodHandle beCtor = null;
+    try {
+      Class<?> beInfoCls = Class.forName("net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData$BlockEntityInfo");
+      var dataLookup = MethodHandles.privateLookupIn(ClientboundLevelChunkPacketData.class, MethodHandles.lookup());
+      dataCtor = dataLookup.findConstructor(ClientboundLevelChunkPacketData.class,
+        MethodType.methodType(void.class, Map.class, byte[].class, List.class));
+      var beLookup = MethodHandles.privateLookupIn(beInfoCls, MethodHandles.lookup());
+      beCtor = beLookup.findConstructor(beInfoCls,
+        MethodType.methodType(void.class, byte.class, short.class, BlockEntityType.class, Optional.class));
+    } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+    }
+    CHUNK_PACKET_DATA_CTOR = dataCtor;
+    BLOCK_ENTITY_INFO_CTOR = beCtor;
+  }
+
+  private static BeRules beRules() {
+    BeRules rules = beRules;
+    if (rules != null) {
+      return rules;
+    }
+    Map<String, BeRule> byName = new java.util.HashMap<>(128);
+    Reference2ByteOpenHashMap<BlockEntityType<?>> byType = new Reference2ByteOpenHashMap<>(64);
+    byType.defaultReturnValue((byte) 0);
+    for (BlockEntityType<?> type : BuiltInRegistries.BLOCK_ENTITY_TYPE) {
+      var key = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type);
+      if (key == null) {
+        continue;
+      }
+      byte flags = 0;
+      if ("minecraft".equals(key.getNamespace())) {
+        String path = key.getPath();
+        if (NO_TAG_NAMES.contains(path)) {
+          flags |= BE_FLAG_NO_TAG;
+        }
+        if (ChunkShell.NON_RENDERED_ENTITY_IDS.contains(path)) {
+          flags |= BE_FLAG_LOGIC;
+        }
+        BeRule rule = new BeRule(type, flags);
+        byName.put(key.toString(), rule);
+        byName.put(path, rule);
+      } else {
+        byName.put(key.toString(), new BeRule(type, (byte) 0));
+      }
+      if (flags != 0) {
+        byType.put(type, flags);
+      }
+    }
+    rules = new BeRules(byName, byType);
+    beRules = rules;
+    return rules;
+  }
 
   private ChunkCodec() {
   }
@@ -145,25 +246,45 @@ final class ChunkCodec {
       && ChunkShell.supported(level) && activeBorderSections > 0
       ? ChunkShell.captureNeighborBorders(world, level, chunkX, chunkZ, activeBorderSections)
       : null;
-    var lightEngine = level.getChunkSource().getLightEngine();
-    int minSection = level.getMinSectionY();
     DataLayer[] skyLight = new DataLayer[sections.length + 2];
     DataLayer[] blockLight = new DataLayer[sections.length + 2];
-    var skyListener = level.dimensionType().hasSkyLight() ? lightEngine.getLayerListener(LightLayer.SKY) : null;
-    var blockListener = lightEngine.getLayerListener(LightLayer.BLOCK);
-    for (int i = -1; i <= sections.length; i++) {
-      SectionPos sectionPos = SectionPos.of(chunkX, minSection + i, chunkZ);
-      if (skyListener != null) {
-        DataLayer sky = skyListener.getDataLayerData(sectionPos);
-        skyLight[i + 1] = sky == null ? null : (sky.isEmpty() ? EMPTY_LIGHT : sky.copy());
+    boolean hasSky = level.dimensionType().hasSkyLight();
+    SWMRNibbleArray[] skyNibbles = hasSky ? chunk.starlight$getSkyNibbles() : null;
+    SWMRNibbleArray[] blockNibbles = chunk.starlight$getBlockNibbles();
+    if (blockNibbles != null) {
+      for (int i = 0; i < sections.length + 2; i++) {
+        if (skyNibbles != null && i < skyNibbles.length && skyNibbles[i] != null) {
+          DataLayer sky = skyNibbles[i].toVanillaNibble();
+          skyLight[i] = sky == null ? null : (sky.isEmpty() ? EMPTY_LIGHT : sky);
+        }
+        if (i < blockNibbles.length && blockNibbles[i] != null) {
+          DataLayer block = blockNibbles[i].toVanillaNibble();
+          blockLight[i] = block == null ? null : (block.isEmpty() ? EMPTY_LIGHT : block);
+        }
       }
-      DataLayer block = blockListener.getDataLayerData(sectionPos);
-      blockLight[i + 1] = block == null ? null : (block.isEmpty() ? EMPTY_LIGHT : block.copy());
+    } else {
+      var lightEngine = level.getChunkSource().getLightEngine();
+      int minSection = level.getMinSectionY();
+      var skyListener = hasSky ? lightEngine.getLayerListener(LightLayer.SKY) : null;
+      var blockListener = lightEngine.getLayerListener(LightLayer.BLOCK);
+      for (int i = -1; i <= sections.length; i++) {
+        SectionPos sectionPos = SectionPos.of(chunkX, minSection + i, chunkZ);
+        if (skyListener != null) {
+          DataLayer sky = skyListener.getDataLayerData(sectionPos);
+          skyLight[i + 1] = sky == null ? null : (sky.isEmpty() ? EMPTY_LIGHT : sky.copy());
+        }
+        DataLayer block = blockListener.getDataLayerData(sectionPos);
+        blockLight[i + 1] = block == null ? null : (block.isEmpty() ? EMPTY_LIGHT : block.copy());
+      }
     }
     boolean strippedContainers = false;
     List<EntityRecord> entities = new ArrayList<>();
+    BeRules rules = beRules();
+    Reference2ByteOpenHashMap<BlockEntityType<?>> flagsByType = rules.byType();
     for (BlockEntity entity : chunk.blockEntities.values()) {
-      if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
+      BlockEntityType<?> type = entity.getType();
+      byte flags = flagsByType.getByte(type);
+      if (stripContainers && (flags & BE_FLAG_LOGIC) != 0) {
         strippedContainers = true;
         continue;
       }
@@ -172,10 +293,15 @@ final class ChunkCodec {
       if ((mask != null && mask.test(state, blockPos.getY())) || !entity.isValidBlockState(state)) {
         continue;
       }
+      if ((flags & BE_FLAG_NO_TAG) != 0) {
+        entities.add(new EntityRecord(blockPos.immutable(), type, null));
+        continue;
+      }
       CompoundTag update = entity.sanitizeSentNbt(BlockEntityAccess.updateTag(entity, level.registryAccess()));
-      entities.add(new EntityRecord(blockPos.immutable(), entity.getType(), update.isEmpty() ? null : update.copy()));
+      entities.add(new EntityRecord(blockPos.immutable(), type, update.isEmpty() ? null : update.copy()));
     }
     if (!(chunk instanceof LevelChunk)) {
+      Map<String, BeRule> rulesByName = rules.byName();
       for (BlockPos blockPos : chunk.getBlockEntitiesPos()) {
         if (chunk.blockEntities.containsKey(blockPos)) {
           continue;
@@ -184,7 +310,8 @@ final class ChunkCodec {
         if (tag == null) {
           continue;
         }
-        if (stripContainers && ChunkShell.isNonRenderedContainerId(tag.getStringOr("id", ""))) {
+        BeRule rule = rulesByName.get(tag.getStringOr("id", ""));
+        if (rule != null && stripContainers && (rule.flags() & BE_FLAG_LOGIC) != 0) {
           strippedContainers = true;
           continue;
         }
@@ -192,14 +319,26 @@ final class ChunkCodec {
         if (!state.hasBlockEntity() || (mask != null && mask.test(state, blockPos.getY()))) {
           continue;
         }
+        if (rule != null && (rule.flags() & BE_FLAG_NO_TAG) != 0) {
+          if (rule.type().isValid(state)) {
+            entities.add(new EntityRecord(blockPos.immutable(), rule.type(), null));
+          }
+          continue;
+        }
         BlockEntity entity = BlockEntityAccess.load(blockPos, state, tag, level.registryAccess());
         if (entity != null && entity.isValidBlockState(state)) {
-          if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
+          BlockEntityType<?> loadedType = entity.getType();
+          byte loadedFlags = flagsByType.getByte(loadedType);
+          if (stripContainers && (loadedFlags & BE_FLAG_LOGIC) != 0) {
             strippedContainers = true;
             continue;
           }
+          if ((loadedFlags & BE_FLAG_NO_TAG) != 0) {
+            entities.add(new EntityRecord(blockPos.immutable(), loadedType, null));
+            continue;
+          }
           CompoundTag update = entity.sanitizeSentNbt(BlockEntityAccess.updateTag(entity, level.registryAccess()));
-          entities.add(new EntityRecord(blockPos.immutable(), entity.getType(), update.isEmpty() ? null : update));
+          entities.add(new EntityRecord(blockPos.immutable(), loadedType, update.isEmpty() ? null : update));
         }
       }
     }
@@ -231,7 +370,7 @@ final class ChunkCodec {
     }
     boolean modified = shellResult.modified() || options.mask() != null || snapshot.strippedContainers();
     return encode(level, snapshot.x(), snapshot.z(), snapshot.sections(), snapshot.heights(), entities,
-      output -> writeLight(output, snapshot.skyLight(), snapshot.blockLight()), options.updates(), modified, shellResult.surfaceMaxY());
+      snapshot.skyLight(), snapshot.blockLight(), options.updates(), modified, shellResult.surfaceMaxY());
   }
 
   static ChunkData loadedDirect(ServerLevel level, LevelChunk chunk, boolean updates) {
@@ -313,53 +452,60 @@ final class ChunkCodec {
       return new DiskResult(DiskIssue.POSITION);
     }
     boolean biomeRetrogen = isBiomeOnlyRetrogen(tag);
-    SerializableChunkData data = SerializableChunkData.parse(level, level.palettedContainerFactory(), tag);
-    if (data == null || (!biomeRetrogen && !data.chunkStatus().isOrAfter(ChunkStatus.LIGHT))) {
-      return new DiskResult(DiskIssue.INCOMPLETE);
-    }
-    boolean vanillaLight = !tag.contains(SaveUtil.STARLIGHT_VERSION_TAG) && tag.getBooleanOr("isLightOn", false);
-    if (!hasValidDiskLight(tag, data.lightCorrect(), biomeRetrogen || data.chunkStatus() == ChunkStatus.FULL)) {
-      return new DiskResult(DiskIssue.LIGHT);
-    }
     int count = level.getSectionsCount();
     int minSection = level.getMinSectionY();
     LevelChunkSection[] sections = new LevelChunkSection[count];
     DataLayer[] blockLight = new DataLayer[count + 2];
     DataLayer[] skyLight = new DataLayer[count + 2];
-    for (var section : data.sectionData()) {
-      int index = section.y() - minSection;
-      if (index >= 0 && index < count) {
-        sections[index] = biomeRetrogen
-          ? BiomeAccess.withSavedNoiseBiomes(level.palettedContainerFactory(), data, section.chunkSection(), section.y())
-          : section.chunkSection();
+    ListTag directBlockEntities = null;
+    SerializableChunkData retrogenData = null;
+
+    if (!biomeRetrogen) {
+      ChunkStatus status = SerializableChunkData.getChunkStatusFromTag(tag);
+      if (status == null || !status.isOrAfter(ChunkStatus.LIGHT)) {
+        return new DiskResult(DiskIssue.INCOMPLETE);
       }
-      int lightIndex = index + 1;
-      if (lightIndex >= 0 && lightIndex < blockLight.length) {
-        StarlightSectionData state = (StarlightSectionData) (Object) section;
-        blockLight[lightIndex] = vanillaLight ? section.blockLight() : light(section.blockLight(), state.starlight$getBlockLightState());
-        if (level.dimensionType().hasSkyLight()) {
-          skyLight[lightIndex] = vanillaLight ? section.skyLight() : light(section.skyLight(), state.starlight$getSkyLightState());
+      boolean lightCorrect = tag.getBooleanOr("isLightOn", false);
+      if (!hasValidDiskLight(tag, lightCorrect, status == ChunkStatus.FULL)) {
+        return new DiskResult(DiskIssue.LIGHT);
+      }
+      boolean starlight = tag.contains(SaveUtil.STARLIGHT_VERSION_TAG);
+      boolean nonEmpty = extractSectionsDirect(level, tag, sections, skyLight, blockLight, starlight, minSection, count);
+      directBlockEntities = tag.getListOrEmpty("block_entities");
+      if (!nonEmpty && directBlockEntities.isEmpty()) {
+        if (diskBorders != null && options.surfaceShell() && ChunkShell.supported(level)) {
+          diskBorders.putAllOpen(level.getWorld().getUID(), x, z);
+        }
+        ChunkData emptyChunk = tryEmptyFromLayers(level, x, z, skyLight, blockLight, options.updates());
+        if (emptyChunk != null) {
+          return new DiskResult(emptyChunk, null);
+        }
+      }
+    } else {
+      retrogenData = SerializableChunkData.parse(level, level.palettedContainerFactory(), tag);
+      if (retrogenData == null) {
+        return new DiskResult(DiskIssue.INCOMPLETE);
+      }
+      boolean vanillaLight = !tag.contains(SaveUtil.STARLIGHT_VERSION_TAG) && tag.getBooleanOr("isLightOn", false);
+      if (!hasValidDiskLight(tag, retrogenData.lightCorrect(), true)) {
+        return new DiskResult(DiskIssue.LIGHT);
+      }
+      for (var section : retrogenData.sectionData()) {
+        int index = section.y() - minSection;
+        if (index >= 0 && index < count) {
+          sections[index] = BiomeAccess.withSavedNoiseBiomes(level.palettedContainerFactory(), retrogenData, section.chunkSection(), section.y());
+        }
+        int lightIndex = index + 1;
+        if (lightIndex >= 0 && lightIndex < blockLight.length) {
+          StarlightSectionData state = (StarlightSectionData) (Object) section;
+          blockLight[lightIndex] = vanillaLight ? section.blockLight() : light(section.blockLight(), state.starlight$getBlockLightState());
+          if (level.dimensionType().hasSkyLight()) {
+            skyLight[lightIndex] = vanillaLight ? section.skyLight() : light(section.skyLight(), state.starlight$getSkyLightState());
+          }
         }
       }
     }
-    boolean allAir = data.blockEntities().isEmpty();
-    if (allAir) {
-      for (int i = 0; i < count; i++) {
-        if (sections[i] != null && !sections[i].hasOnlyAir()) {
-          allAir = false;
-          break;
-        }
-      }
-    }
-    if (allAir && !biomeRetrogen) {
-      if (diskBorders != null && options.surfaceShell() && ChunkShell.supported(level)) {
-        diskBorders.putAllOpen(level.getWorld().getUID(), x, z);
-      }
-      ChunkData emptyChunk = tryEmptyFromLayers(level, x, z, skyLight, blockLight, options.updates());
-      if (emptyChunk != null) {
-        return new DiskResult(emptyChunk, null);
-      }
-    }
+
     LevelChunkSection empty = null;
     for (int i = 0; i < count; i++) {
       if (sections[i] == null) {
@@ -372,13 +518,13 @@ final class ChunkCodec {
     ChunkShell.Result shellResult;
     if (options.surfaceShell()) {
       ChunkShell.NeighborBorders diskNeighborBorders = null;
+      java.util.UUID worldId = null;
       if (diskBorders != null && ChunkShell.supported(level)) {
-        java.util.UUID worldId = level.getWorld().getUID();
-        diskBorders.putFromSections(worldId, x, z, sections);
+        worldId = level.getWorld().getUID();
         diskNeighborBorders = diskBorders.lookupBorders(worldId, x, z, sections.length);
       }
       shellResult = ChunkShell.apply(level, sections, skyLight, blockLight,
-        diskNeighborBorders, options.mask());
+        diskNeighborBorders, options.mask(), diskBorders, worldId, x, z);
     } else {
       shellResult = ChunkShell.Result.NONE;
       if (options.mask() != null) {
@@ -386,10 +532,13 @@ final class ChunkCodec {
       }
     }
     boolean[] stripped = new boolean[1];
-    List<EntityRecord> entities = diskBlockEntities(level, data, sections, shellResult, options.stripContainers(), stripped);
+    List<EntityRecord> entities = biomeRetrogen
+      ? diskBlockEntities(level, retrogenData, sections, shellResult, options.stripContainers(), stripped)
+      : diskBlockEntitiesDirect(level, x, z, directBlockEntities, sections, shellResult, options.stripContainers(), stripped);
+    Map<Heightmap.Types, long[]> heightmaps = biomeRetrogen ? retrogenData.heightmaps() : extractHeightmapsDirect(tag);
     boolean modified = biomeRetrogen || shellResult.modified() || options.mask() != null || stripped[0];
-    ChunkData chunk = encode(level, x, z, sections, data.heightmaps(), entities,
-      output -> writeLight(output, skyLight, blockLight), options.updates(), modified, shellResult.surfaceMaxY());
+    ChunkData chunk = encode(level, x, z, sections, heightmaps, entities,
+      skyLight, blockLight, options.updates(), modified, shellResult.surfaceMaxY());
     return new DiskResult(chunk, chunk == null ? DiskIssue.SIZE : null);
   }
 
@@ -422,8 +571,47 @@ final class ChunkCodec {
     return (version == runtimeVersion || migratedFullChunk) && tag.get("isLightOn") instanceof ByteTag;
   }
 
-  private record EmptyTemplate(ClientboundLevelChunkPacketData chunkData, ClientboundLightUpdatePacketData lightData,
-    int bytes, ChunkData.Signature signature) {
+  private static final class EmptyTemplate implements EmptyChunkWire.Source {
+    private final ServerLevel level;
+    private final ClientboundLevelChunkWithLightPacket zeroPacket;
+    private final ClientboundLevelChunkPacketData chunkData;
+    private final ClientboundLightUpdatePacketData lightData;
+    private final int bytes;
+    private final ChunkData.Signature signature;
+    private volatile EmptyChunkWire cachedWire;
+
+    EmptyTemplate(ServerLevel level, ClientboundLevelChunkWithLightPacket zeroPacket,
+      ClientboundLevelChunkPacketData chunkData, ClientboundLightUpdatePacketData lightData,
+      int bytes, ChunkData.Signature signature) {
+      this.level = level;
+      this.zeroPacket = zeroPacket;
+      this.chunkData = chunkData;
+      this.lightData = lightData;
+      this.bytes = bytes;
+      this.signature = signature;
+    }
+
+    ClientboundLevelChunkPacketData chunkData() { return this.chunkData; }
+    ClientboundLightUpdatePacketData lightData() { return this.lightData; }
+    int bytes() { return this.bytes; }
+    ChunkData.Signature signature() { return this.signature; }
+
+    @Override
+    public EmptyChunkWire wireFor(int threshold, int packetId) {
+      EmptyChunkWire wire = this.cachedWire;
+      if (wire != null && wire.matches(threshold, packetId)) {
+        return wire;
+      }
+      synchronized (this) {
+        wire = this.cachedWire;
+        if (wire != null && wire.matches(threshold, packetId)) {
+          return wire;
+        }
+        wire = EmptyChunkWire.compile(this.level, this.zeroPacket, threshold, packetId);
+        this.cachedWire = wire;
+        return wire;
+      }
+    }
   }
 
   private static DataLayer fullSkyLight() {
@@ -482,10 +670,10 @@ final class ChunkCodec {
     var packet = new ClientboundLevelChunkWithLightPacket(x, z, template.chunkData(), template.lightData());
     packet.setReady(true);
     if (!updates) {
-      return new ChunkData(packet, template.bytes(), null, null, null, false, Integer.MIN_VALUE);
+      return new ChunkData(packet, template.bytes(), null, null, null, false, Integer.MIN_VALUE, template);
     }
     return new ChunkData(packet, template.bytes(), null, template.signature(),
-      LightPacketAccess.packet(x, z, template.lightData()), false, Integer.MIN_VALUE);
+      LightPacketAccess.packet(x, z, template.lightData()), false, Integer.MIN_VALUE, template);
   }
 
   private static EmptyTemplate buildEmptyTemplate(ServerLevel level, boolean fullSky) {
@@ -499,13 +687,13 @@ final class ChunkCodec {
       Arrays.fill(skyLight, FULL_SKY_LIGHT);
     }
     ChunkData built = encode(level, 0, 0, sections, Map.of(), List.of(),
-      output -> writeLight(output, skyLight, blockLight), true, false, Integer.MIN_VALUE);
-    return new EmptyTemplate(PacketAccess.chunkData(built.packet()), PacketAccess.lightData(built.packet()),
-      built.bytes(), built.signature());
+      skyLight, blockLight, true, false, Integer.MIN_VALUE);
+    return new EmptyTemplate(level, built.packet(), PacketAccess.chunkData(built.packet()),
+      PacketAccess.lightData(built.packet()), built.bytes(), built.signature());
   }
 
   private static ChunkData encode(ServerLevel level, int x, int z, LevelChunkSection[] sections,
-    Map<Heightmap.Types, long[]> heights, List<EntityRecord> entities, Consumer<RegistryFriendlyByteBuf> writeLight,
+    Map<Heightmap.Types, long[]> heights, List<EntityRecord> entities, DataLayer[] skyLight, DataLayer[] blockLight,
     boolean updates, boolean modified, int surfaceMaxY) {
     int sectionBytes = 0;
     for (LevelChunkSection section : sections) {
@@ -513,6 +701,9 @@ final class ChunkCodec {
     }
     if (sectionBytes > 2 * 1024 * 1024) {
       return null;
+    }
+    if (CHUNK_PACKET_DATA_CTOR != null && BLOCK_ENTITY_INFO_CTOR != null) {
+      return encodeDirect(level, x, z, sections, sectionBytes, heights, entities, skyLight, blockLight, updates, modified, surfaceMaxY);
     }
     ByteBuf buffer = PooledByteBufAllocator.DEFAULT.directBuffer(Math.min(MAX_PACKET_BYTES, sectionBytes + 16384), MAX_PACKET_BYTES);
     try {
@@ -526,7 +717,7 @@ final class ChunkCodec {
       }
       writeBlockEntities(output, entities);
       int lightStart = output.writerIndex();
-      writeLight.accept(output);
+      writeLight(output, skyLight, blockLight);
       int bytes = buffer.readableBytes();
       var packet = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(output);
       if (output.isReadable()) {
@@ -540,23 +731,246 @@ final class ChunkCodec {
     }
   }
 
+  private static ChunkData encodeDirect(ServerLevel level, int x, int z, LevelChunkSection[] sections, int sectionBytes,
+    Map<Heightmap.Types, long[]> heights, List<EntityRecord> entities, DataLayer[] skyLight, DataLayer[] blockLight,
+    boolean updates, boolean modified, int surfaceMaxY) {
+    byte[] sectionBuf = new byte[sectionBytes];
+    FriendlyByteBuf secOut = new FriendlyByteBuf(Unpooled.wrappedBuffer(sectionBuf).writerIndex(0));
+    for (int i = 0; i < sections.length; i++) {
+      sections[i].write(secOut, null, i);
+    }
+    Map<Heightmap.Types, long[]> hmMap = prepareHeightmaps(level, sections, heights);
+    List<Object> beList;
+    if (entities.isEmpty()) {
+      beList = List.of();
+    } else {
+      beList = new ArrayList<>(entities.size());
+      try {
+        for (EntityRecord entity : entities) {
+          BlockPos pos = entity.pos();
+          byte packedXZ = (byte) (((pos.getX() & 15) << 4) | (pos.getZ() & 15));
+          beList.add(BLOCK_ENTITY_INFO_CTOR.invoke(packedXZ, (short) pos.getY(), entity.type(),
+            Optional.ofNullable(entity.updateTag())));
+        }
+      } catch (Throwable t) {
+        throw new IllegalStateException("Failed to construct BlockEntityInfo", t);
+      }
+    }
+    ClientboundLevelChunkPacketData chunkData;
+    try {
+      chunkData = (ClientboundLevelChunkPacketData) CHUNK_PACKET_DATA_CTOR.invoke(hmMap, sectionBuf, beList);
+    } catch (Throwable t) {
+      throw new IllegalStateException("Failed to construct ClientboundLevelChunkPacketData", t);
+    }
+    BitSet skyMask = new BitSet();
+    BitSet blockMask = new BitSet();
+    BitSet emptySky = new BitSet();
+    BitSet emptyBlock = new BitSet();
+    List<byte[]> skyUpdates = lightUpdates(skyLight, skyMask, emptySky);
+    List<byte[]> blockUpdates = lightUpdates(blockLight, blockMask, emptyBlock);
+    ClientboundLightUpdatePacketData lightData = new ClientboundLightUpdatePacketData(
+      skyMask, blockMask, emptySky, emptyBlock, skyUpdates, blockUpdates);
+    ClientboundLevelChunkWithLightPacket packet = new ClientboundLevelChunkWithLightPacket(x, z, chunkData, lightData);
+    packet.setReady(true);
+
+    int lightBytes = lightByteSize(skyMask, blockMask, emptySky, emptyBlock, skyUpdates, blockUpdates);
+    int bytes = 8 + heightmapByteSize(hmMap) + VarInt.getByteSize(sectionBytes) + sectionBytes
+      + blockEntityByteSize(entities) + lightBytes;
+    if (bytes > MAX_PACKET_BYTES) {
+      return null;
+    }
+    if (!updates) {
+      return new ChunkData(packet, bytes, null, null, null, modified, surfaceMaxY);
+    }
+    ChunkData.Signature sig = signatureDirect(x, z, sectionBuf, hmMap, entities, skyMask, blockMask,
+      emptySky, emptyBlock, skyUpdates, blockUpdates, lightBytes);
+    return new ChunkData(packet, bytes, null, sig, LightPacketAccess.packet(x, z, lightData), modified, surfaceMaxY);
+  }
+
+  private static Map<Heightmap.Types, long[]> prepareHeightmaps(ServerLevel level, LevelChunkSection[] sections,
+    Map<Heightmap.Types, long[]> stored) {
+    Map<Heightmap.Types, long[]> maps = new EnumMap<>(Heightmap.Types.class);
+    int bits = Mth.ceillog2(level.getHeight() + 1);
+    int expectedLength = (256 + (64 / bits) - 1) / (64 / bits);
+    for (Heightmap.Types type : Heightmap.Types.values()) {
+      if (!type.sendToClient()) {
+        continue;
+      }
+      long[] heights = stored.get(type);
+      if (heights == null || heights.length != expectedLength) {
+        SimpleBitStorage rebuilt = new SimpleBitStorage(bits, 256);
+        for (int z = 0; z < 16; z++) {
+          for (int x = 0; x < 16; x++) {
+            for (int y = level.getHeight() - 1; y >= 0; y--) {
+              if (type.isOpaque().test(sections[y >> 4].getBlockState(x, y & 15, z))) {
+                rebuilt.set((z << 4) | x, y + 1);
+                break;
+              }
+            }
+          }
+        }
+        heights = rebuilt.getRaw();
+      }
+      maps.put(type, heights);
+    }
+    return maps;
+  }
+
+  private static int heightmapByteSize(Map<Heightmap.Types, long[]> maps) {
+    int size = VarInt.getByteSize(maps.size());
+    for (long[] arr : maps.values()) {
+      size += 1 + VarInt.getByteSize(arr.length) + (arr.length << 3);
+    }
+    return size;
+  }
+
+  private static int blockEntityByteSize(List<EntityRecord> entities) {
+    int size = VarInt.getByteSize(entities.size());
+    for (EntityRecord e : entities) {
+      size += 4 + (e.updateTag() == null ? 1 : 64);
+    }
+    return size;
+  }
+
+  private static int bitSetByteSize(BitSet bs) {
+    int longs = (bs.length() + 63) >>> 6;
+    return VarInt.getByteSize(longs) + (longs << 3);
+  }
+
+  private static int lightByteSize(BitSet skyMask, BitSet blockMask, BitSet emptySky, BitSet emptyBlock,
+    List<byte[]> skyUpdates, List<byte[]> blockUpdates) {
+    int size = bitSetByteSize(skyMask) + bitSetByteSize(blockMask) + bitSetByteSize(emptySky) + bitSetByteSize(emptyBlock)
+      + VarInt.getByteSize(skyUpdates.size()) + VarInt.getByteSize(blockUpdates.size());
+    for (byte[] arr : skyUpdates) {
+      size += VarInt.getByteSize(arr.length) + arr.length;
+    }
+    for (byte[] arr : blockUpdates) {
+      size += VarInt.getByteSize(arr.length) + arr.length;
+    }
+    return size;
+  }
+
+  private static ChunkData.Signature signatureDirect(int x, int z, byte[] sectionBuf, Map<Heightmap.Types, long[]> hmMap,
+    List<EntityRecord> entities, BitSet skyMask, BitSet blockMask, BitSet emptySky, BitSet emptyBlock,
+    List<byte[]> skyUpdates, List<byte[]> blockUpdates, int lightBytes) {
+    long[] t = murmur128Array(sectionBuf, ((long) x << 32) ^ (z & 0xffffffffL));
+    long t1 = t[0], t2 = t[1];
+    for (var entry : hmMap.entrySet()) {
+      t1 ^= fmix64(entry.getKey().ordinal() + 1L);
+      long[] arr = entry.getValue();
+      for (long v : arr) {
+        t1 = Long.rotateLeft(t1 ^ (v * HASH_C1), 27) * 5 + 0x52dce729L;
+      }
+    }
+    for (EntityRecord e : entities) {
+      t2 ^= fmix64(e.pos().asLong() ^ System.identityHashCode(e.type()));
+      if (e.updateTag() != null) {
+        t2 ^= fmix64(e.updateTag().hashCode());
+      }
+    }
+    long l1 = fmix64(skyMask.hashCode() ^ ((long) blockMask.hashCode() << 32));
+    long l2 = fmix64(emptySky.hashCode() ^ ((long) emptyBlock.hashCode() << 32));
+    for (byte[] arr : skyUpdates) {
+      long[] h = murmur128Array(arr, l1);
+      l1 = h[0];
+      l2 ^= h[1];
+    }
+    for (byte[] arr : blockUpdates) {
+      long[] h = murmur128Array(arr, l2);
+      l1 ^= h[0];
+      l2 = h[1];
+    }
+    return new ChunkData.Signature(t1, t2, l1, l2, lightBytes);
+  }
+
+  private static long[] murmur128Array(byte[] data, long seed) {
+    int length = data.length;
+    long t1 = seed;
+    long t2 = seed;
+    int blocks = length >>> 4;
+    for (int i = 0; i < blocks; i++) {
+      int idx = i << 4;
+      long k1 = (long) LONG_LE.get(data, idx);
+      long k2 = (long) LONG_LE.get(data, idx + 8);
+      k1 *= HASH_C1;
+      k1 = Long.rotateLeft(k1, 31);
+      k1 *= HASH_C2;
+      t1 ^= k1;
+      t1 = Long.rotateLeft(t1, 27);
+      t1 += t2;
+      t1 = t1 * 5 + 0x52dce729L;
+
+      k2 *= HASH_C2;
+      k2 = Long.rotateLeft(k2, 33);
+      k2 *= HASH_C1;
+      t2 ^= k2;
+      t2 = Long.rotateLeft(t2, 31);
+      t2 += t1;
+      t2 = t2 * 5 + 0x38495ab5L;
+    }
+    int tail = blocks << 4;
+    long tk1 = 0L;
+    long tk2 = 0L;
+    switch (length & 15) {
+      case 15: tk2 ^= ((long) data[tail + 14] & 0xffL) << 48;
+      case 14: tk2 ^= ((long) data[tail + 13] & 0xffL) << 40;
+      case 13: tk2 ^= ((long) data[tail + 12] & 0xffL) << 32;
+      case 12: tk2 ^= ((long) data[tail + 11] & 0xffL) << 24;
+      case 11: tk2 ^= ((long) data[tail + 10] & 0xffL) << 16;
+      case 10: tk2 ^= ((long) data[tail + 9] & 0xffL) << 8;
+      case 9:  tk2 ^= ((long) data[tail + 8] & 0xffL);
+               tk2 *= HASH_C2;
+               tk2 = Long.rotateLeft(tk2, 33);
+               tk2 *= HASH_C1;
+               t2 ^= tk2;
+      case 8:  tk1 ^= ((long) data[tail + 7] & 0xffL) << 56;
+      case 7:  tk1 ^= ((long) data[tail + 6] & 0xffL) << 48;
+      case 6:  tk1 ^= ((long) data[tail + 5] & 0xffL) << 40;
+      case 5:  tk1 ^= ((long) data[tail + 4] & 0xffL) << 32;
+      case 4:  tk1 ^= ((long) data[tail + 3] & 0xffL) << 24;
+      case 3:  tk1 ^= ((long) data[tail + 2] & 0xffL) << 16;
+      case 2:  tk1 ^= ((long) data[tail + 1] & 0xffL) << 8;
+      case 1:  tk1 ^= ((long) data[tail] & 0xffL);
+               tk1 *= HASH_C1;
+               tk1 = Long.rotateLeft(tk1, 31);
+               tk1 *= HASH_C2;
+               t1 ^= tk1;
+    }
+    t1 ^= length;
+    t2 ^= length;
+    t1 += t2;
+    t2 += t1;
+    t1 = fmix64(t1);
+    t2 = fmix64(t2);
+    t1 += t2;
+    t2 += t1;
+    return new long[]{t1, t2};
+  }
+
   private static ChunkData snapshot(ClientboundLevelChunkWithLightPacket packet, ByteBuf buffer, int lightStart, int bytes,
     boolean modified, int surfaceMaxY) {
     int lightBytes = bytes - lightStart;
-    var signature = signature(buffer, lightStart, lightBytes);
+    var signature = signature(buffer, 0, lightStart, lightBytes);
     long key = PacketAccess.chunkKey(packet);
     return new ChunkData(packet, bytes, null, signature,
       LightPacketAccess.packet(ChunkPos.getX(key), ChunkPos.getZ(key), PacketAccess.lightData(packet)),
       modified, surfaceMaxY);
   }
 
-  private static ChunkData.Signature signature(ByteBuf buffer, int lightStart, int lightBytes) {
+  private static ChunkData.Signature signature(ByteBuf buffer, int payloadStart, int lightStart, int lightBytes) {
+    int terrainBytes = lightStart - payloadStart;
+    long[] terrain = murmur128(buffer, payloadStart, terrainBytes);
+    long[] light = murmur128(buffer, lightStart, lightBytes);
+    return new ChunkData.Signature(terrain[0], terrain[1], light[0], light[1], lightBytes);
+  }
+
+  private static long[] murmur128(ByteBuf buffer, int offset, int length) {
     // Compute 128-bit MurmurHash3 directly over the ByteBuf without allocations or SHA-256 overhead.
     long t1 = 0L;
     long t2 = 0L;
-    int tBlocks = lightStart >>> 4;
+    int tBlocks = length >>> 4;
     for (int i = 0; i < tBlocks; i++) {
-      int idx = i << 4;
+      int idx = offset + (i << 4);
       long k1 = buffer.getLongLE(idx);
       long k2 = buffer.getLongLE(idx + 8);
       k1 *= HASH_C1;
@@ -575,10 +989,10 @@ final class ChunkCodec {
       t2 += t1;
       t2 = t2 * 5 + 0x38495ab5L;
     }
-    int tTail = tBlocks << 4;
+    int tTail = offset + (tBlocks << 4);
     long tk1 = 0L;
     long tk2 = 0L;
-    switch (lightStart & 15) {
+    switch (length & 15) {
       case 15: tk2 ^= ((long) buffer.getByte(tTail + 14) & 0xffL) << 48;
       case 14: tk2 ^= ((long) buffer.getByte(tTail + 13) & 0xffL) << 40;
       case 13: tk2 ^= ((long) buffer.getByte(tTail + 12) & 0xffL) << 32;
@@ -603,76 +1017,15 @@ final class ChunkCodec {
                tk1 *= HASH_C2;
                t1 ^= tk1;
     }
-    t1 ^= lightStart;
-    t2 ^= lightStart;
+    t1 ^= length;
+    t2 ^= length;
     t1 += t2;
     t2 += t1;
     t1 = fmix64(t1);
     t2 = fmix64(t2);
     t1 += t2;
     t2 += t1;
-
-    long l1 = 0L;
-    long l2 = 0L;
-    int lBlocks = lightBytes >>> 4;
-    for (int i = 0; i < lBlocks; i++) {
-      int idx = lightStart + (i << 4);
-      long k1 = buffer.getLongLE(idx);
-      long k2 = buffer.getLongLE(idx + 8);
-      k1 *= HASH_C1;
-      k1 = Long.rotateLeft(k1, 31);
-      k1 *= HASH_C2;
-      l1 ^= k1;
-      l1 = Long.rotateLeft(l1, 27);
-      l1 += l2;
-      l1 = l1 * 5 + 0x52dce729L;
-
-      k2 *= HASH_C2;
-      k2 = Long.rotateLeft(k2, 33);
-      k2 *= HASH_C1;
-      l2 ^= k2;
-      l2 = Long.rotateLeft(l2, 31);
-      l2 += l1;
-      l2 = l2 * 5 + 0x38495ab5L;
-    }
-    int lTail = lightStart + (lBlocks << 4);
-    long lk1 = 0L;
-    long lk2 = 0L;
-    switch (lightBytes & 15) {
-      case 15: lk2 ^= ((long) buffer.getByte(lTail + 14) & 0xffL) << 48;
-      case 14: lk2 ^= ((long) buffer.getByte(lTail + 13) & 0xffL) << 40;
-      case 13: lk2 ^= ((long) buffer.getByte(lTail + 12) & 0xffL) << 32;
-      case 12: lk2 ^= ((long) buffer.getByte(lTail + 11) & 0xffL) << 24;
-      case 11: lk2 ^= ((long) buffer.getByte(lTail + 10) & 0xffL) << 16;
-      case 10: lk2 ^= ((long) buffer.getByte(lTail + 9) & 0xffL) << 8;
-      case 9:  lk2 ^= ((long) buffer.getByte(lTail + 8) & 0xffL);
-               lk2 *= HASH_C2;
-               lk2 = Long.rotateLeft(lk2, 33);
-               lk2 *= HASH_C1;
-               l2 ^= lk2;
-      case 8:  lk1 ^= ((long) buffer.getByte(lTail + 7) & 0xffL) << 56;
-      case 7:  lk1 ^= ((long) buffer.getByte(lTail + 6) & 0xffL) << 48;
-      case 6:  lk1 ^= ((long) buffer.getByte(lTail + 5) & 0xffL) << 40;
-      case 5:  lk1 ^= ((long) buffer.getByte(lTail + 4) & 0xffL) << 32;
-      case 4:  lk1 ^= ((long) buffer.getByte(lTail + 3) & 0xffL) << 24;
-      case 3:  lk1 ^= ((long) buffer.getByte(lTail + 2) & 0xffL) << 16;
-      case 2:  lk1 ^= ((long) buffer.getByte(lTail + 1) & 0xffL) << 8;
-      case 1:  lk1 ^= ((long) buffer.getByte(lTail) & 0xffL);
-               lk1 *= HASH_C1;
-               lk1 = Long.rotateLeft(lk1, 31);
-               lk1 *= HASH_C2;
-               l1 ^= lk1;
-    }
-    l1 ^= lightBytes;
-    l2 ^= lightBytes;
-    l1 += l2;
-    l2 += l1;
-    l1 = fmix64(l1);
-    l2 = fmix64(l2);
-    l1 += l2;
-    l2 += l1;
-
-    return new ChunkData.Signature(t1, t2, l1, l2, lightBytes);
+    return new long[]{t1, t2};
   }
 
   private static long fmix64(long k) {
@@ -727,36 +1080,343 @@ final class ChunkCodec {
     });
   }
 
-  private static List<EntityRecord> diskBlockEntities(ServerLevel level, SerializableChunkData data,
+
+  private static boolean extractSectionsDirect(ServerLevel level, CompoundTag tag, LevelChunkSection[] sections,
+    DataLayer[] skyLight, DataLayer[] blockLight, boolean starlight, int minSection, int count) {
+    PalettedContainerFactory factory = level.palettedContainerFactory();
+    Registry<Biome> biomeRegistry = level.registryAccess().lookupOrThrow(Registries.BIOME);
+    ConcurrentHashMap<String, Holder<Biome>> biomeCache = BIOME_HOLDER_CACHES.computeIfAbsent(
+      biomeRegistry, ignored -> new ConcurrentHashMap<>(64));
+    boolean hasSky = level.dimensionType().hasSkyLight();
+    ListTag sectionTags = tag.getListOrEmpty("sections");
+    boolean nonEmpty = false;
+    for (int idx = 0, len = sectionTags.size(); idx < len; idx++) {
+      var opt = sectionTags.getCompound(idx);
+      if (opt.isEmpty()) {
+        continue;
+      }
+      CompoundTag sectionTag = opt.get();
+      byte sectionY = sectionTag.getByteOr("Y", Byte.MIN_VALUE);
+      if (sectionY == Byte.MIN_VALUE && !sectionTag.contains("Y")) {
+        continue;
+      }
+      int i = sectionY - minSection;
+      if (i >= 0 && i < count) {
+        PalettedContainer<BlockState> blocks = sectionTag.get("block_states") instanceof CompoundTag blocksTag
+          ? parseBlockStatesFast(blocksTag, factory)
+          : factory.createForBlockStates();
+        PalettedContainer<Holder<Biome>> biomes = sectionTag.get("biomes") instanceof CompoundTag biomesTag
+          ? parseBiomesFast(biomesTag, factory, biomeRegistry, biomeCache)
+          : factory.createForBiomes();
+        LevelChunkSection section = new LevelChunkSection(blocks, biomes);
+        sections[i] = section;
+        if (!section.hasOnlyAir()) {
+          nonEmpty = true;
+        }
+      }
+      if (i < -1 || i > count) {
+        continue;
+      }
+      DataLayer blockData = sectionTag.get("BlockLight") instanceof ByteArrayTag bt ? new DataLayer(bt.getAsByteArray()) : null;
+      DataLayer skyData = hasSky && sectionTag.get("SkyLight") instanceof ByteArrayTag st ? new DataLayer(st.getAsByteArray()) : null;
+      if (starlight) {
+        if (hasSky) {
+          skyLight[i + 1] = light(skyData, sectionTag.getIntOr(SaveUtil.SKYLIGHT_STATE_TAG, -1));
+        }
+        blockLight[i + 1] = light(blockData, sectionTag.getIntOr(SaveUtil.BLOCKLIGHT_STATE_TAG, -1));
+      } else {
+        if (hasSky) {
+          skyLight[i + 1] = skyData;
+        }
+        blockLight[i + 1] = blockData;
+      }
+    }
+    return nonEmpty;
+  }
+
+  private static PalettedContainer<BlockState> parseBlockStatesFast(CompoundTag blocksTag,
+    PalettedContainerFactory factory) {
+    if (blocksTag.get("palette") instanceof ListTag paletteTag) {
+      int size = paletteTag.size();
+      if (size == 1 && !blocksTag.contains("data")) {
+        BlockState state = parseBlockStateTag(paletteTag.getCompound(0).orElse(null));
+        if (state != null) {
+          return new PalettedContainer<>(state, factory.blockStatesStrategy());
+        }
+      } else if (size > 1 && blocksTag.get("data") instanceof LongArrayTag dataTag) {
+        List<BlockState> entries = new ArrayList<>(size);
+        boolean ok = true;
+        for (int i = 0; i < size; i++) {
+          BlockState state = parseBlockStateTag(paletteTag.getCompound(i).orElse(null));
+          if (state == null) {
+            ok = false;
+            break;
+          }
+          entries.add(state);
+        }
+        if (ok) {
+          var packed = new PalettedContainerRO.PackedData<>(entries, Optional.of(Arrays.stream(dataTag.getAsLongArray())));
+          var result = PalettedContainer.unpack(factory.blockStatesStrategy(), packed, factory.defaultBlockState(), null);
+          if (result.isSuccess()) {
+            return result.getOrThrow();
+          }
+        }
+      }
+    }
+    return factory.blockStatesContainerCodec().parse(NbtOps.INSTANCE, blocksTag).getOrThrow();
+  }
+
+  private static BlockState parseBlockStateTag(CompoundTag entry) {
+    if (entry == null) {
+      return null;
+    }
+    String name = entry.getStringOr("Name", "");
+    if (name.isEmpty()) {
+      return null;
+    }
+    var propsTag = entry.get("Properties");
+    if (propsTag == null) {
+      return resolveSimpleBlockState(name);
+    }
+    if (!(propsTag instanceof CompoundTag props)) {
+      return null;
+    }
+    BlockState state = resolveSimpleBlockState(name);
+    if (state == null) {
+      return null;
+    }
+    if (props.isEmpty()) {
+      return state;
+    }
+    StateDefinition<Block, BlockState> def = state.getBlock().getStateDefinition();
+    for (String key : props.keySet()) {
+      Property<?> prop = def.getProperty(key);
+      if (prop == null) {
+        return null;
+      }
+      String val = props.getStringOr(key, null);
+      if (val == null) {
+        return null;
+      }
+      state = applyProperty(state, prop, val);
+      if (state == null) {
+        return null;
+      }
+    }
+    return state;
+  }
+
+  private static BlockState resolveSimpleBlockState(String name) {
+    BlockState cached = SIMPLE_BLOCK_STATES.get(name);
+    if (cached != null) {
+      return cached;
+    }
+    Identifier id = Identifier.tryParse(name);
+    if (id == null) {
+      return null;
+    }
+    var opt = BuiltInRegistries.BLOCK.getOptional(id);
+    if (opt.isEmpty()) {
+      return null;
+    }
+    BlockState state = opt.get().defaultBlockState();
+    SIMPLE_BLOCK_STATES.put(name, state);
+    return state;
+  }
+
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  private static BlockState applyProperty(BlockState state, Property prop, String rawValue) {
+    var parsed = prop.getValue(rawValue);
+    return parsed.isPresent() ? state.setValue(prop, (Comparable) parsed.get()) : null;
+  }
+
+  private static PalettedContainer<Holder<Biome>> parseBiomesFast(CompoundTag biomesTag,
+    PalettedContainerFactory factory, Registry<Biome> biomeRegistry, ConcurrentHashMap<String, Holder<Biome>> cache) {
+    if (biomesTag.get("palette") instanceof ListTag paletteTag) {
+      int size = paletteTag.size();
+      if (size == 1 && !biomesTag.contains("data")) {
+        Holder<Biome> holder = resolveBiomeHolder(paletteTag.getString(0).orElse(""), biomeRegistry, cache);
+        if (holder != null) {
+          return new PalettedContainer<>(holder, factory.biomeStrategy());
+        }
+      } else if (size > 1 && biomesTag.get("data") instanceof LongArrayTag dataTag) {
+        List<Holder<Biome>> entries = new ArrayList<>(size);
+        boolean ok = true;
+        for (int i = 0; i < size; i++) {
+          Holder<Biome> holder = resolveBiomeHolder(paletteTag.getString(i).orElse(""), biomeRegistry, cache);
+          if (holder == null) {
+            ok = false;
+            break;
+          }
+          entries.add(holder);
+        }
+        if (ok) {
+          var packed = new PalettedContainerRO.PackedData<>(entries, Optional.of(Arrays.stream(dataTag.getAsLongArray())));
+          var result = PalettedContainer.unpack(factory.biomeStrategy(), packed, factory.defaultBiome(), null);
+          if (result.isSuccess()) {
+            return result.getOrThrow();
+          }
+        }
+      }
+    }
+    return factory.biomeContainerRWCodec().parse(NbtOps.INSTANCE, biomesTag).getOrThrow();
+  }
+
+  private static Holder<Biome> resolveBiomeHolder(String name, Registry<Biome> biomeRegistry,
+    ConcurrentHashMap<String, Holder<Biome>> cache) {
+    if (name.isEmpty()) {
+      return null;
+    }
+    Holder<Biome> cached = cache.get(name);
+    if (cached != null) {
+      return cached;
+    }
+    Identifier id = Identifier.tryParse(name);
+    if (id == null) {
+      return null;
+    }
+    var opt = biomeRegistry.get(id);
+    if (opt.isEmpty()) {
+      return null;
+    }
+    Holder<Biome> holder = opt.get();
+    cache.put(name, holder);
+    return holder;
+  }
+
+  private static Map<Heightmap.Types, long[]> extractHeightmapsDirect(CompoundTag tag) {
+    CompoundTag heightmaps = tag.getCompoundOrEmpty("Heightmaps");
+    if (heightmaps.isEmpty()) {
+      return Map.of();
+    }
+    Map<Heightmap.Types, long[]> out = new EnumMap<>(Heightmap.Types.class);
+    for (Heightmap.Types type : Heightmap.Types.values()) {
+      if (type.sendToClient() && heightmaps.get(type.getSerializationKey()) instanceof LongArrayTag arr) {
+        out.put(type, arr.getAsLongArray());
+      }
+    }
+    return out;
+  }
+
+  private static List<EntityRecord> diskBlockEntitiesDirect(ServerLevel level, int chunkX, int chunkZ, ListTag blockEntities,
     LevelChunkSection[] sections, ChunkShell.Result shellResult, boolean stripContainers, boolean[] stripped) {
+    if (blockEntities == null || blockEntities.isEmpty()) {
+      return List.of();
+    }
+    BeRules rules = beRules();
+    Map<String, BeRule> rulesByName = rules.byName();
+    Reference2ByteOpenHashMap<BlockEntityType<?>> flagsByType = rules.byType();
+    int minSection = level.getMinSectionY();
     List<EntityRecord> entities = new ArrayList<>();
-    for (CompoundTag tag : data.blockEntities()) {
-      BlockPos pos = BlockEntity.getPosFromTag(data.chunkPos(), tag);
-      int sectionIndex = (pos.getY() >> 4) - level.getMinSectionY();
+    for (int idx = 0, len = blockEntities.size(); idx < len; idx++) {
+      var opt = blockEntities.getCompound(idx);
+      if (opt.isEmpty()) {
+        continue;
+      }
+      CompoundTag beTag = opt.get();
+      BeRule rule = rulesByName.get(beTag.getStringOr("id", ""));
+      if (rule != null && stripContainers && (rule.flags() & BE_FLAG_LOGIC) != 0) {
+        stripped[0] = true;
+        continue;
+      }
+      int bx = beTag.getIntOr("x", Integer.MIN_VALUE);
+      int by = beTag.getIntOr("y", Integer.MIN_VALUE);
+      int bz = beTag.getIntOr("z", Integer.MIN_VALUE);
+      int sectionIndex = (by >> 4) - minSection;
       if (sectionIndex < 0 || sectionIndex >= sections.length
-        || (pos.getX() >> 4) != PacketAccess.x(data.chunkPos()) || (pos.getZ() >> 4) != PacketAccess.z(data.chunkPos())) {
+        || (bx >> 4) != chunkX || (bz >> 4) != chunkZ) {
         continue;
       }
-      if (!shellResult.keepBlock(pos.getX(), pos.getY(), pos.getZ())) {
+      if (!shellResult.keepBlock(bx, by, bz)) {
         stripped[0] = true;
         continue;
       }
-      if (stripContainers && ChunkShell.isNonRenderedContainerId(tag.getStringOr("id", ""))) {
-        stripped[0] = true;
-        continue;
-      }
-      var state = sections[sectionIndex].getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+      var state = sections[sectionIndex].getBlockState(bx & 15, by & 15, bz & 15);
       if (!state.hasBlockEntity()) {
         continue;
       }
-      BlockEntity entity = BlockEntityAccess.load(pos, state, tag, level.registryAccess());
+      if (rule != null && (rule.flags() & BE_FLAG_NO_TAG) != 0) {
+        if (rule.type().isValid(state)) {
+          entities.add(new EntityRecord(new BlockPos(bx, by, bz), rule.type(), null));
+        }
+        continue;
+      }
+      BlockPos pos = new BlockPos(bx, by, bz);
+      BlockEntity entity = BlockEntityAccess.load(pos, state, beTag, level.registryAccess());
       if (entity != null && entity.isValidBlockState(state)) {
-        if (stripContainers && ChunkShell.isNonRenderedContainer(entity.getType())) {
+        BlockEntityType<?> loadedType = entity.getType();
+        byte loadedFlags = flagsByType.getByte(loadedType);
+        if (stripContainers && (loadedFlags & BE_FLAG_LOGIC) != 0) {
           stripped[0] = true;
           continue;
         }
+        if ((loadedFlags & BE_FLAG_NO_TAG) != 0) {
+          entities.add(new EntityRecord(pos, loadedType, null));
+          continue;
+        }
         CompoundTag update = entity.sanitizeSentNbt(BlockEntityAccess.updateTag(entity, level.registryAccess()));
-        entities.add(new EntityRecord(pos.immutable(), entity.getType(), update.isEmpty() ? null : update));
+        entities.add(new EntityRecord(pos, loadedType, update.isEmpty() ? null : update));
+      }
+    }
+    return entities;
+  }
+
+  private static List<EntityRecord> diskBlockEntities(ServerLevel level, SerializableChunkData data,
+    LevelChunkSection[] sections, ChunkShell.Result shellResult, boolean stripContainers, boolean[] stripped) {
+    List<CompoundTag> list = data.blockEntities();
+    if (list.isEmpty()) {
+      return List.of();
+    }
+    BeRules rules = beRules();
+    Map<String, BeRule> rulesByName = rules.byName();
+    Reference2ByteOpenHashMap<BlockEntityType<?>> flagsByType = rules.byType();
+    int chunkX = PacketAccess.x(data.chunkPos());
+    int chunkZ = PacketAccess.z(data.chunkPos());
+    int minSection = level.getMinSectionY();
+    List<EntityRecord> entities = new ArrayList<>();
+    for (CompoundTag tag : list) {
+      BeRule rule = rulesByName.get(tag.getStringOr("id", ""));
+      if (rule != null && stripContainers && (rule.flags() & BE_FLAG_LOGIC) != 0) {
+        stripped[0] = true;
+        continue;
+      }
+      int bx = tag.getIntOr("x", Integer.MIN_VALUE);
+      int by = tag.getIntOr("y", Integer.MIN_VALUE);
+      int bz = tag.getIntOr("z", Integer.MIN_VALUE);
+      int sectionIndex = (by >> 4) - minSection;
+      if (sectionIndex < 0 || sectionIndex >= sections.length
+        || (bx >> 4) != chunkX || (bz >> 4) != chunkZ) {
+        continue;
+      }
+      if (!shellResult.keepBlock(bx, by, bz)) {
+        stripped[0] = true;
+        continue;
+      }
+      var state = sections[sectionIndex].getBlockState(bx & 15, by & 15, bz & 15);
+      if (!state.hasBlockEntity()) {
+        continue;
+      }
+      if (rule != null && (rule.flags() & BE_FLAG_NO_TAG) != 0) {
+        if (rule.type().isValid(state)) {
+          entities.add(new EntityRecord(new BlockPos(bx, by, bz), rule.type(), null));
+        }
+        continue;
+      }
+      BlockPos pos = new BlockPos(bx, by, bz);
+      BlockEntity entity = BlockEntityAccess.load(pos, state, tag, level.registryAccess());
+      if (entity != null && entity.isValidBlockState(state)) {
+        BlockEntityType<?> loadedType = entity.getType();
+        byte loadedFlags = flagsByType.getByte(loadedType);
+        if (stripContainers && (loadedFlags & BE_FLAG_LOGIC) != 0) {
+          stripped[0] = true;
+          continue;
+        }
+        if ((loadedFlags & BE_FLAG_NO_TAG) != 0) {
+          entities.add(new EntityRecord(pos, loadedType, null));
+          continue;
+        }
+        CompoundTag update = entity.sanitizeSentNbt(BlockEntityAccess.updateTag(entity, level.registryAccess()));
+        entities.add(new EntityRecord(pos, loadedType, update.isEmpty() ? null : update));
       }
     }
     return entities;

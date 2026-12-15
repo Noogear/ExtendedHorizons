@@ -14,6 +14,9 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.event.server.PluginDisableEvent;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.world.StructureGrowEvent;
 import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.SignChangeEvent;
@@ -130,9 +133,29 @@ public final class ViewListener implements Listener {
     this.views.chunkChanged(event.getBlock());
   }
 
+  @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+  public void onBlockExplode(BlockExplodeEvent event) {
+    this.views.blocksChanged(event.getBlock().getWorld(), event.blockList());
+  }
+
+  @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+  public void onEntityExplode(EntityExplodeEvent event) {
+    var world = event.getLocation().getWorld();
+    if (world != null) {
+      this.views.blocksChanged(world, event.blockList());
+    }
+  }
+
+  @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+  public void onStructureGrow(StructureGrowEvent event) {
+    this.views.statesChanged(event.getWorld(), event.getBlocks());
+  }
+
   @EventHandler(priority = EventPriority.MONITOR)
   public void onChunkLoad(ChunkLoadEvent event) {
-    this.views.invalidate(event.getWorld(), event.getChunk().getX(), event.getChunk().getZ());
+    if (event.isNewChunk()) {
+      this.views.invalidate(event.getWorld(), event.getChunk().getX(), event.getChunk().getZ());
+    }
   }
 
   @EventHandler(priority = EventPriority.MONITOR)

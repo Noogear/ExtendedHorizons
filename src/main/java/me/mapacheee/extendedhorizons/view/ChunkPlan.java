@@ -2,10 +2,12 @@ package me.mapacheee.extendedhorizons.view;
 
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
+import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.world.level.ChunkPos;
 
 // Queue absolute positions so moving the center cannot restart or skip unfinished work.
 final class ChunkPlan {
+  static final int MAX_INCREMENTAL_STEP = 4;
   private final LongLinkedOpenHashSet queued = new LongLinkedOpenHashSet();
   private long[] offsets;
   private int originX;
@@ -18,10 +20,12 @@ final class ChunkPlan {
     this.originX = view.x();
     this.originZ = view.z();
     this.offsets = ChunkOrder.offsets(view.distance(), view.direction());
+    this.cursor = ChunkOrder.startCursor(this.offsets, Math.max(0, view.nativeDistance() - 1));
   }
 
   void move(ViewSnapshot old, ViewSnapshot next) {
-    if (Math.abs(next.x() - old.x()) > 1 || Math.abs(next.z() - old.z()) > 1) {
+    int maxStep = Math.max(Math.abs(next.x() - old.x()), Math.abs(next.z() - old.z()));
+    if (maxStep > MAX_INCREMENTAL_STEP) {
       this.queued.removeIf((long key) -> !ChunkStream.retained(next, ChunkPos.getX(key), ChunkPos.getZ(key)));
     }
     this.addDifference(next, old, next.distance(), false);
@@ -32,12 +36,42 @@ final class ChunkPlan {
   private void addDifference(ViewSnapshot from, ViewSnapshot subtract, int radius, boolean nativeDisk) {
     int stepX = from.x() - subtract.x();
     int stepZ = from.z() - subtract.z();
-    if (Math.abs(stepX) <= 1 && Math.abs(stepZ) <= 1 && (stepX != 0 || stepZ != 0)) {
+    int maxStep = Math.max(Math.abs(stepX), Math.abs(stepZ));
+    if (maxStep == 0) {
+      return;
+    }
+    if (maxStep == 1) {
       long[] precomputed = ChunkOrder.moveOffsets(radius, stepX, stepZ, nativeDisk);
       int baseX = from.x();
       int baseZ = from.z();
       for (long offset : precomputed) {
         this.add(PacketAccess.chunkKey(baseX + ChunkPos.getX(offset), baseZ + ChunkPos.getZ(offset)));
+      }
+      return;
+    }
+    if (maxStep <= MAX_INCREMENTAL_STEP) {
+      int curX = subtract.x();
+      int curZ = subtract.z();
+      int targetX = from.x();
+      int targetZ = from.z();
+      int subX = subtract.x();
+      int subZ = subtract.z();
+      while (curX != targetX || curZ != targetZ) {
+        int sx = Integer.compare(targetX, curX);
+        int sz = Integer.compare(targetZ, curZ);
+        int nextX = curX + sx;
+        int nextZ = curZ + sz;
+        long[] precomputed = ChunkOrder.moveOffsets(radius, sx, sz, nativeDisk);
+        for (long offset : precomputed) {
+          int px = nextX + ChunkPos.getX(offset);
+          int pz = nextZ + ChunkPos.getZ(offset);
+          if (inDisk(targetX, targetZ, radius, px, pz, nativeDisk)
+            && !inDisk(subX, subZ, radius, px, pz, nativeDisk)) {
+            this.add(PacketAccess.chunkKey(px, pz));
+          }
+        }
+        curX = nextX;
+        curZ = nextZ;
       }
       return;
     }
@@ -55,6 +89,15 @@ final class ChunkPlan {
         this.addRow(Math.max(first, subtract.x() + other + 1), last, z);
       }
     }
+  }
+
+  private static boolean inDisk(int cx, int cz, int radius, int x, int z, boolean nativeDisk) {
+    if (nativeDisk) {
+      int limit = radius + 1;
+      return Math.abs(x - cx) <= limit && Math.abs(z - cz) <= limit
+        && ChunkTrackingView.isWithinDistance(cx, cz, radius, x, z, true);
+    }
+    return ChunkTrackingView.isWithinDistance(cx, cz, radius, x, z, false);
   }
 
   static int extent(int radius, int z, boolean nativeDisk) {
@@ -109,8 +152,8 @@ final class ChunkPlan {
   }
 
   private boolean useQueue() {
-    // Service both newly exposed chunks and the unfinished initial sweep while flying.
-    return !this.queued.isEmpty() && (this.offsets == null || this.cursor == this.offsets.length || (this.consumed & 3) == 0);
+    // 3:1 interleaving: prioritize newly exposed movement chunks without starving the initial sweep.
+    return !this.queued.isEmpty() && (this.offsets == null || this.cursor == this.offsets.length || (this.consumed & 3) != 3);
   }
 
   boolean isEmpty() {

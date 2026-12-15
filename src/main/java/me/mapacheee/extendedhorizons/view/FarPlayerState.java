@@ -3,8 +3,11 @@ package me.mapacheee.extendedhorizons.view;
 import me.mapacheee.extendedhorizons.compat.PacketAccess;
 import com.mojang.datafixers.util.Pair;
 import me.mapacheee.extendedhorizons.config.Config;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Avatar;
 import net.minecraft.world.entity.Entity;
@@ -27,11 +30,14 @@ final class FarPlayerState {
 
   private static final EquipmentSlot[] EQUIPMENT = {EquipmentSlot.MAINHAND, EquipmentSlot.OFFHAND,
     EquipmentSlot.FEET, EquipmentSlot.LEGS, EquipmentSlot.CHEST, EquipmentSlot.HEAD, EquipmentSlot.BODY};
+  private static final double POS_DEADBAND_SQ = 0.25 * 0.25;
+  private static final int ANGLE_DEADBAND = 4;
 
   private final Player player;
   private final UUID uuid;
   private final FarPlayerIndex index;
   private final Config.FarPlayers settings;
+  private final long[] slotHashes = new long[EQUIPMENT.length];
   private FarPlayerIndex.Cell cell;
   private volatile Snapshot snapshot;
   private volatile long generation;
@@ -55,6 +61,10 @@ final class FarPlayerState {
   }
 
   synchronized void capture(Location location, boolean worldEnabled) {
+    this.capture(location, worldEnabled, true);
+  }
+
+  synchronized void capture(Location location, boolean worldEnabled, boolean sampleSlow) {
     if (this.closed) {
       return;
     }
@@ -76,19 +86,22 @@ final class FarPlayerState {
     var data = entity.getEntityData();
     byte flags = data.get(Metadata.FLAGS);
     byte hand = data.get(Metadata.HAND);
-    byte skinParts = data.get(Avatar.DATA_PLAYER_MODE_CUSTOMISATION);
     Pose pose = data.get(Metadata.POSE);
+    byte skinParts = previous == null || sampleSlow ? data.get(Avatar.DATA_PLAYER_MODE_CUSTOMISATION) : previous.skinParts();
+
     var equipment = previous == null ? List.<Pair<EquipmentSlot, ItemStack>>of() : previous.equipment();
-    if (this.settings.equipment()) {
+    if (this.settings.equipment() && (previous == null || sampleSlow)) {
       ArrayList<Pair<EquipmentSlot, ItemStack>> changes = null;
       for (int i = 0; i < EQUIPMENT.length; i++) {
         EquipmentSlot slot = EQUIPMENT[i];
         ItemStack current = entity.getItemBySlot(slot);
-        if (equipment.isEmpty() || !ItemStack.matches(equipment.get(i).getSecond(), current)) {
+        long hash = FarPlayerPackets.visualHash(current);
+        if (equipment.isEmpty() || this.slotHashes[i] != hash) {
+          this.slotHashes[i] = hash;
           if (changes == null) {
             changes = new ArrayList<>(equipment);
           }
-          var item = Pair.of(slot, current.copy());
+          var item = Pair.of(slot, FarPlayerPackets.stripVisual(current));
           if (equipment.isEmpty()) {
             changes.add(item);
           } else {
@@ -100,23 +113,60 @@ final class FarPlayerState {
         equipment = List.copyOf(changes);
       }
     }
+
+    double px = location.getX();
+    double py = location.getY();
+    double pz = location.getZ();
+    float yaw = entity.getYRot();
+    float pitch = entity.getXRot();
+    float headYaw = entity.getYHeadRot();
+    boolean onGround = entity.onGround();
     long chunk = PacketAccess.chunkKey(x, z);
+
     if (previous != null && previous.world() == world && previous.chunk() == chunk
-      && previous.x() == location.getX() && previous.y() == location.getY() && previous.z() == location.getZ()
-      && previous.yaw() == entity.getYRot() && previous.pitch() == entity.getXRot() && previous.headYaw() == entity.getYHeadRot()
-      && previous.onGround() == entity.onGround() && previous.flags() == flags && previous.hand() == hand
+      && previous.onGround() == onGround && previous.flags() == flags && previous.hand() == hand
       && previous.skinParts() == skinParts && previous.pose() == pose
       && previous.equipment() == equipment && previous.swing() == this.swing) {
-      return;
+      double dx = px - previous.x();
+      double dy = py - previous.y();
+      double dz = pz - previous.z();
+      if (dx * dx + dy * dy + dz * dz < POS_DEADBAND_SQ
+        && angleDelta(yaw, previous.yaw()) < ANGLE_DEADBAND
+        && angleDelta(pitch, previous.pitch()) < ANGLE_DEADBAND
+        && angleDelta(headYaw, previous.headYaw()) < ANGLE_DEADBAND) {
+        return;
+      }
     }
+
+    ClientboundSetEntityDataPacket metaPacket;
+    if (previous != null && previous.flags() == flags && previous.hand() == hand
+      && previous.skinParts() == skinParts && previous.pose() == pose) {
+      metaPacket = previous.metaPacket();
+    } else {
+      metaPacket = new ClientboundSetEntityDataPacket(this.replicaId, List.of(
+        SynchedEntityData.DataValue.create(Metadata.FLAGS, flags),
+        SynchedEntityData.DataValue.create(Metadata.HAND, hand),
+        SynchedEntityData.DataValue.create(Avatar.DATA_PLAYER_MODE_CUSTOMISATION, skinParts),
+        SynchedEntityData.DataValue.create(Metadata.POSE, pose)));
+    }
+    byte packedHeadYaw = Mth.packDegrees(headYaw);
+    ClientboundRotateHeadPacket headPacket = previous != null && previous.packedHeadYaw() == packedHeadYaw
+      ? previous.headPacket()
+      : FarPlayerPackets.rotateHead(this.replicaId, packedHeadYaw);
+
     this.snapshot = new Snapshot(this, this.generation, this.uuid, this.replicaId, entity.getId(), world,
-      chunk, location.getX(), location.getY(), location.getZ(), entity.getYRot(), entity.getXRot(),
-      entity.getYHeadRot(), entity.onGround(), flags, hand, skinParts, pose, equipment, this.swing);
+      chunk, px, py, pz, yaw, pitch, headYaw, packedHeadYaw, onGround, flags, hand, skinParts, pose,
+      equipment, this.swing, metaPacket, headPacket);
     var nextCell = this.index.cell(world, x, z);
     if (!nextCell.equals(this.cell)) {
       this.index.move(this, this.cell, nextCell);
       this.cell = nextCell;
     }
+  }
+
+  private static int angleDelta(float a, float b) {
+    int d = Math.abs(Mth.packDegrees(a) - Mth.packDegrees(b)) & 0xFF;
+    return d > 128 ? 256 - d : d;
   }
 
   synchronized void swing(InteractionHand hand) {
@@ -140,18 +190,13 @@ final class FarPlayerState {
   }
 
   record Snapshot(FarPlayerState owner, long generation, UUID uuid, int id, int nativeId, World world,
-    long chunk, double x, double y, double z, float yaw, float pitch, float headYaw, boolean onGround,
-    byte flags, byte hand, byte skinParts, Pose pose, List<Pair<EquipmentSlot, ItemStack>> equipment, Swing swing) {
+    long chunk, double x, double y, double z, float yaw, float pitch, float headYaw, byte packedHeadYaw,
+    boolean onGround, byte flags, byte hand, byte skinParts, Pose pose,
+    List<Pair<EquipmentSlot, ItemStack>> equipment, Swing swing,
+    ClientboundSetEntityDataPacket metaPacket, ClientboundRotateHeadPacket headPacket) {
 
     boolean current() {
       return this.generation == this.owner.generation;
-    }
-
-    List<SynchedEntityData.DataValue<?>> appearance() {
-      return List.of(SynchedEntityData.DataValue.create(Metadata.FLAGS, this.flags),
-        SynchedEntityData.DataValue.create(Metadata.HAND, this.hand),
-        SynchedEntityData.DataValue.create(Avatar.DATA_PLAYER_MODE_CUSTOMISATION, this.skinParts),
-        SynchedEntityData.DataValue.create(Metadata.POSE, this.pose));
     }
   }
 

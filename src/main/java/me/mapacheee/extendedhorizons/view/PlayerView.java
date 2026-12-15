@@ -38,6 +38,7 @@ public final class PlayerView {
   private int permissionDistance = -1;
   private long nextPermissionCheck;
   private final AtomicReference<List<FarPlayerState.Snapshot>> farCandidates = new AtomicReference<>();
+  private final FarPlayerIndex.QueryScratch farQueryScratch = new FarPlayerIndex.QueryScratch(24);
   private final AtomicBoolean closed = new AtomicBoolean();
   private volatile AtomicReference<ViewSnapshot> latest = new AtomicReference<>();
   private final Location location = new Location(null, 0, 0, 0);
@@ -47,6 +48,7 @@ public final class PlayerView {
   private double lastX;
   private double lastZ;
   private int farTicks;
+  private int farSlowTicks;
 
   PlayerView(Plugin plugin, ChunkSource source, Config settings, Player player, ChunkStream stream, FarPlayerIndex farIndex,
     DistancePermissions permissions, IntSupplier distanceLimit) {
@@ -112,18 +114,31 @@ public final class PlayerView {
     boolean enabled = distance > nativeDistance && worldEnabled;
     int quantizedY = this.location.getBlockY() & ~7;
     boolean spectator = this.player.getGameMode() == GameMode.SPECTATOR;
-    ViewSnapshot next = new ViewSnapshot(world, this.location.getBlockX() >> 4, this.location.getBlockZ() >> 4,
-      nativeDistance, distance, direction, enabled, quantizedY, spectator);
+    int cx = this.location.getBlockX() >> 4;
+    int cz = this.location.getBlockZ() >> 4;
     boolean sampleFar = this.farState != null && ++this.farTicks >= this.settings.farPlayers().updateTicks();
     boolean nativeRemoved = this.farState != null && this.stream.consumeNativePlayerRemoval();
+    ViewSnapshot prev = this.lastPublished;
+    if (!sampleFar && !nativeRemoved && prev != null
+      && prev.world() == world && prev.x() == cx && prev.z() == cz
+      && prev.nativeDistance() == nativeDistance && prev.distance() == distance
+      && prev.direction() == direction && prev.enabled() == enabled
+      && prev.y() == quantizedY && prev.spectator() == spectator
+      && this.stream.sleeping()) {
+      return;
+    }
+    ViewSnapshot next = new ViewSnapshot(world, cx, cz, nativeDistance, distance, direction, enabled, quantizedY, spectator);
     if (sampleFar) {
       this.farTicks = 0;
-      this.farState.capture(this.location, worldEnabled);
+      this.farSlowTicks += this.settings.farPlayers().updateTicks();
+      boolean sampleSlow = this.farSlowTicks >= this.settings.farPlayers().slowSampleTicks();
+      if (sampleSlow) {
+        this.farSlowTicks = 0;
+      }
+      this.farState.capture(this.location, worldEnabled, sampleSlow);
     }
     if (sampleFar || nativeRemoved) {
-      this.farCandidates.set(this.farIndex.candidates(this.player, next, this.stream, this.settings.farPlayers().maxPerViewer() * 3));
-    } else if (next.equals(this.lastPublished) && this.stream.sleeping()) {
-      return;
+      this.farCandidates.set(this.farIndex.candidates(this.player, next, this.stream, this.settings.farPlayers().maxPerViewer() * 3, this.farQueryScratch));
     }
     this.lastPublished = next;
     var latestForArea = this.latest;

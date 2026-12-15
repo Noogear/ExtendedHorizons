@@ -14,6 +14,8 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.PositionPath;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.phys.Vec3;
@@ -51,6 +53,62 @@ final class FarPlayerPackets {
 
   static boolean attacksReplica(Object message, IntSet replicas) {
     return ATTACK_DETECTOR.matches(message, replicas);
+  }
+
+
+  static long visualHash(ItemStack item) {
+    if (item == null || item.isEmpty()) {
+      return 0L;
+    }
+    long h = 0xcbf29ce484222325L;
+    h = mix(h, BuiltInRegistries.ITEM.getId(item.getItem()));
+    h = mix(h, item.hasFoil() ? 1 : 0);
+    var dy = item.get(DataComponents.DYED_COLOR);
+    if (dy != null) h = mix(h, dy.hashCode());
+    var trim = item.get(DataComponents.TRIM);
+    if (trim != null) h = mix(h, trim.hashCode());
+    var cmd = item.get(DataComponents.CUSTOM_MODEL_DATA);
+    if (cmd != null) h = mix(h, cmd.hashCode());
+    var model = item.get(DataComponents.ITEM_MODEL);
+    if (model != null) h = mix(h, model.hashCode());
+    var profile = item.get(DataComponents.PROFILE);
+    if (profile != null) h = mix(h, profile.hashCode());
+    var banner = item.get(DataComponents.BANNER_PATTERNS);
+    if (banner != null) h = mix(h, banner.hashCode());
+    var base = item.get(DataComponents.BASE_COLOR);
+    if (base != null) h = mix(h, base.ordinal());
+    return h;
+  }
+
+  private static long mix(long h, int v) {
+    h ^= (v & 0xffffffffL);
+    return h * 0x100000001b3L;
+  }
+
+  static ItemStack stripVisual(ItemStack item) {
+    if (item == null || item.isEmpty()) {
+      return ItemStack.EMPTY;
+    }
+    ItemStack stripped = new ItemStack(item.getItem(), 1);
+    if (item.hasFoil()) {
+      stripped.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+    }
+    copyComponent(item, stripped, DataComponents.DYED_COLOR);
+    copyComponent(item, stripped, DataComponents.TRIM);
+    copyComponent(item, stripped, DataComponents.CUSTOM_MODEL_DATA);
+    copyComponent(item, stripped, DataComponents.ITEM_MODEL);
+    copyComponent(item, stripped, DataComponents.PROFILE);
+    copyComponent(item, stripped, DataComponents.BANNER_PATTERNS);
+    copyComponent(item, stripped, DataComponents.BASE_COLOR);
+    copyComponent(item, stripped, DataComponents.EQUIPPABLE);
+    return stripped;
+  }
+
+  private static <T> void copyComponent(ItemStack src, ItemStack dst, net.minecraft.core.component.DataComponentType<T> type) {
+    T val = src.get(type);
+    if (val != null) {
+      dst.set(type, val);
+    }
   }
 
   static SwingAnimation animation(ItemStack item) {

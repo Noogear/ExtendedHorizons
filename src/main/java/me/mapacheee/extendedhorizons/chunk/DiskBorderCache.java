@@ -1,8 +1,8 @@
 package me.mapacheee.extendedhorizons.chunk;
 
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.util.BitStorage;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.GlobalPalette;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -10,66 +10,85 @@ import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
 
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.StampedLock;
 
 /**
- * Ephemeral, non-blocking, disk-path-only border cache keyed by {@code (world, cx, cz)}.
- *
- * <p>Never caches live loaded chunks and never keys on {@link PalettedContainer.Data} object
- * identity (which is mutated in place by {@code storage.set}). Entries expire automatically after
- * 5 seconds and are explicitly invalidated whenever a chunk is loaded, refreshed, or edited.
+ * Ephemeral, non-blocking, disk-path-only border cache keyed by {@code (world, ChunkPos.pack(cx, cz))}.
+ * Uses per-world StampedLock + primitive Long2ObjectOpenHashMap with zero CoordKey allocations.
  */
 final class DiskBorderCache {
 
   static final int MAX_ENTRIES = 2048;
   static final long TTL_SECONDS = 5L;
 
-  private static final int OWN_X0 = 1;
-  private static final int OWN_X15 = 2;
-  private static final int OWN_Z0 = 4;
-  private static final int OWN_Z15 = 8;
+  static final int OWN_X0 = 1;
+  static final int OWN_X15 = 2;
+  static final int OWN_Z0 = 4;
+  static final int OWN_Z15 = 8;
 
   private static final ChunkFaces ALL_OPEN_CHUNK = new ChunkFaces(0, new byte[0], new byte[0],
     new short[0][], new short[0][], new short[0][], new short[0][]);
 
-  private final Cache<CoordKey, ChunkFaces> cache;
+  private final int maxEntries;
+  private final long ttlNanos;
+  private final ConcurrentHashMap<UUID, WorldCache> worlds = new ConcurrentHashMap<>();
 
   DiskBorderCache() {
     this(MAX_ENTRIES, TTL_SECONDS);
   }
 
   DiskBorderCache(int maxEntries, long ttlSeconds) {
-    this.cache = CacheBuilder.newBuilder()
-      .maximumSize(maxEntries)
-      .expireAfterWrite(ttlSeconds, TimeUnit.SECONDS)
-      .build();
+    this.maxEntries = Math.max(64, maxEntries);
+    this.ttlNanos = TimeUnit.SECONDS.toNanos(ttlSeconds);
+  }
+
+  private WorldCache worldCache(UUID worldId) {
+    WorldCache wc = this.worlds.get(worldId);
+    if (wc == null) {
+      wc = this.worlds.computeIfAbsent(worldId, ignored -> new WorldCache(this.maxEntries, this.ttlNanos));
+    }
+    return wc;
   }
 
   void putAllOpen(UUID worldId, int cx, int cz) {
-    this.cache.put(new CoordKey(worldId, cx, cz), ALL_OPEN_CHUNK);
+    this.worldCache(worldId).put(ChunkPos.pack(cx, cz), ALL_OPEN_CHUNK, System.nanoTime());
+  }
+
+  void put(UUID worldId, int cx, int cz, ChunkFaces faces) {
+    this.worldCache(worldId).put(ChunkPos.pack(cx, cz), faces, System.nanoTime());
   }
 
   void putFromSections(UUID worldId, int cx, int cz, LevelChunkSection[] sections) {
     ChunkFaces faces = extractChunkFaces(sections);
-    this.cache.put(new CoordKey(worldId, cx, cz), faces);
+    this.put(worldId, cx, cz, faces);
   }
 
   void invalidate(UUID worldId, int cx, int cz) {
-    this.cache.invalidate(new CoordKey(worldId, cx, cz));
+    WorldCache wc = this.worlds.get(worldId);
+    if (wc != null) {
+      wc.remove(ChunkPos.pack(cx, cz));
+    }
   }
 
   void invalidateAll() {
-    this.cache.invalidateAll();
+    this.worlds.clear();
   }
 
   ChunkShell.NeighborBorders lookupBorders(UUID worldId, int cx, int cz, int sectionCount) {
     if (sectionCount <= 0) {
       return null;
     }
-    ChunkFaces xm = this.cache.getIfPresent(new CoordKey(worldId, cx - 1, cz));
-    ChunkFaces xp = this.cache.getIfPresent(new CoordKey(worldId, cx + 1, cz));
-    ChunkFaces zm = this.cache.getIfPresent(new CoordKey(worldId, cx, cz - 1));
-    ChunkFaces zp = this.cache.getIfPresent(new CoordKey(worldId, cx, cz + 1));
+    WorldCache wc = this.worlds.get(worldId);
+    if (wc == null) {
+      return null;
+    }
+    long now = System.nanoTime();
+    ChunkFaces xm = wc.get(ChunkPos.pack(cx - 1, cz), now);
+    ChunkFaces xp = wc.get(ChunkPos.pack(cx + 1, cz), now);
+    ChunkFaces zm = wc.get(ChunkPos.pack(cx, cz - 1), now);
+    ChunkFaces zp = wc.get(ChunkPos.pack(cx, cz + 1), now);
     int loadedMask = (xm != null ? ChunkShell.FACE_XM : 0)
       | (xp != null ? ChunkShell.FACE_XP : 0)
       | (zm != null ? ChunkShell.FACE_ZM : 0)
@@ -309,7 +328,114 @@ final class DiskBorderCache {
     return new ChunkFaces(active, allOpen, faceOpenMask, faceX0, faceX15, faceZ0, faceZ15);
   }
 
-  private record CoordKey(UUID worldId, int cx, int cz) {
+  private static final class WorldCache {
+    private final StampedLock lock = new StampedLock();
+    private final Long2ObjectOpenHashMap<Entry> map = new Long2ObjectOpenHashMap<>(256);
+    private final int maxEntries;
+    private final long ttlNanos;
+    private Entry head;
+    private Entry tail;
+
+    WorldCache(int maxEntries, long ttlNanos) {
+      this.maxEntries = maxEntries;
+      this.ttlNanos = ttlNanos;
+    }
+
+    ChunkFaces get(long key, long now) {
+      long stamp = this.lock.tryOptimisticRead();
+      if (stamp != 0L) {
+        Entry e = this.map.get(key);
+        if (this.lock.validate(stamp)) {
+          return (e != null && now < e.expiresAt) ? e.faces : null;
+        }
+      }
+      stamp = this.lock.readLock();
+      try {
+        Entry e = this.map.get(key);
+        return (e != null && now < e.expiresAt) ? e.faces : null;
+      } finally {
+        this.lock.unlockRead(stamp);
+      }
+    }
+
+    void put(long key, ChunkFaces faces, long now) {
+      long expiresAt = now + this.ttlNanos;
+      long stamp = this.lock.writeLock();
+      try {
+        Entry existing = this.map.get(key);
+        if (existing != null) {
+          existing.faces = faces;
+          existing.expiresAt = expiresAt;
+          this.unlink(existing);
+          this.linkTail(existing);
+          return;
+        }
+        Entry entry = new Entry(key, faces, expiresAt);
+        this.map.put(key, entry);
+        this.linkTail(entry);
+        while (this.head != null && (this.map.size() > this.maxEntries || now >= this.head.expiresAt)) {
+          Entry victim = this.head;
+          this.unlink(victim);
+          this.map.remove(victim.key);
+        }
+      } finally {
+        this.lock.unlockWrite(stamp);
+      }
+    }
+
+    void remove(long key) {
+      long stamp = this.lock.writeLock();
+      try {
+        Entry removed = this.map.remove(key);
+        if (removed != null) {
+          this.unlink(removed);
+        }
+      } finally {
+        this.lock.unlockWrite(stamp);
+      }
+    }
+
+    private void linkTail(Entry e) {
+      e.prev = this.tail;
+      e.next = null;
+      if (this.tail != null) {
+        this.tail.next = e;
+      } else {
+        this.head = e;
+      }
+      this.tail = e;
+    }
+
+    private void unlink(Entry e) {
+      Entry p = e.prev;
+      Entry n = e.next;
+      if (p != null) {
+        p.next = n;
+      } else {
+        this.head = n;
+      }
+      if (n != null) {
+        n.prev = p;
+      } else {
+        this.tail = p;
+      }
+      e.prev = null;
+      e.next = null;
+    }
+  }
+
+  private static final class Entry {
+    final long key;
+    ChunkFaces faces;
+    long expiresAt;
+    Entry prev;
+    Entry next;
+
+    Entry(long key, ChunkFaces faces, long expiresAt) {
+      this.key = key;
+      this.faces = faces;
+      this.expiresAt = expiresAt;
+    }
   }
 
   record ChunkFaces(int sectionCount, byte[] allOpen, byte[] faceOpenMask,

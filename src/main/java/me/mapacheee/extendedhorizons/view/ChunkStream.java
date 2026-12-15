@@ -53,7 +53,7 @@ import java.util.concurrent.CompletableFuture;
 
 final class ChunkStream extends ChannelDuplexHandler {
 
-  private static final int RETAIN_MARGIN = 2;
+  static final int RETAIN_MARGIN = 1;
   private static final long CENTER_GRACE_NANOS = 100_000_000L;
   private static final long TELEPORT_TIMEOUT_NANOS = 1_000_000_000L;
   private static final long NATIVE_CENTER_GRACE_NANOS = 300_000_000L;
@@ -183,6 +183,7 @@ final class ChunkStream extends ChannelDuplexHandler {
   @Override
   public void channelRead(ChannelHandlerContext ctx, Object message) {
     if (message instanceof ServerboundPongPacket pong && this.pacer.acknowledge(pong.getId(), System.nanoTime())) {
+      this.sleepUntil = 0;
       return;
     }
     if (message instanceof ServerboundAcceptTeleportationPacket ack && this.awaitingTeleportId != null
@@ -550,15 +551,18 @@ final class ChunkStream extends ChannelDuplexHandler {
       }
     }
     if (this.context.channel().isWritable()) {
+      long deadline = now + 3_500_000L;
       this.pacer.tick(now);
       int limit = this.settings.sendsPerTick();
       int sent = this.updates == null ? 0 : this.sendUpdates(Math.max(1, limit / 4), now);
-      this.fill();
-      if (this.nativeCenterReady(next, now)) {
-        sent += this.sendReady(limit - sent, now);
-        if (sent < limit && this.pending.size() < this.settings.inFlightPerPlayer()) {
-          this.fill();
-          this.sendReady(limit - sent, now);
+      if (System.nanoTime() - deadline < 0) {
+        this.fill();
+        if (this.nativeCenterReady(next, now)) {
+          sent += this.sendReady(limit - sent, now);
+          if (sent < limit && this.pending.size() < this.settings.inFlightPerPlayer() && System.nanoTime() - deadline < 0) {
+            this.fill();
+            this.sendReady(limit - sent, now);
+          }
         }
       }
       if (this.pacer.shouldProbe(now)) {
@@ -568,7 +572,7 @@ final class ChunkStream extends ChannelDuplexHandler {
     } else {
       this.metrics.throttled.increment();
     }
-    if (candidates != null && this.farPlayers != null && this.farPlayers.sync(this, candidates, this.settings.farPlayers())) {
+    if (candidates != null && this.farPlayers != null && this.farPlayers.sync(this, next, candidates, this.settings.farPlayers())) {
       this.needsFlush = true;
     }
     this.flush();
@@ -695,36 +699,49 @@ final class ChunkStream extends ChannelDuplexHandler {
   }
 
   private void fill() {
+    ViewSnapshot currentView = this.view;
+    if (currentView == null || !currentView.enabled()) {
+      return;
+    }
     int limit = this.settings.inFlightPerPlayer();
     int starts = 0;
     int scanned = 0;
+    long version = this.epoch;
+    ChannelHandlerContext ctx = this.context;
+    World world = currentView.world();
+    boolean allowShell = !this.skipShell;
+    int viewX = currentView.x();
+    int viewZ = currentView.z();
+    int viewDist = currentView.distance();
     while (!this.plan.isEmpty() && starts < limit && this.pending.size() < limit && scanned++ < 1024) {
       long key = this.plan.first();
       int x = ChunkPos.getX(key);
       int z = ChunkPos.getZ(key);
-      boolean nativeRange = inNativeRange(this.view, x, z);
-      if (!this.desired(key) || this.nativeChunks.contains(key) || this.pending.contains(key)
-        || (!this.needsFullChunk.contains(key) && (this.extended.contains(key) || nativeRange))
+      if (!ChunkTrackingView.isWithinDistance(viewX, viewZ, viewDist, x, z, false)
+        || this.nativeChunks.contains(key) || this.pending.contains(key)
+        || (!this.needsFullChunk.contains(key) && (this.extended.contains(key) || inNativeRange(currentView, x, z)))
         || this.retries.containsKey(key)) {
         this.plan.advance();
         continue;
       }
-      CompletableFuture<ChunkData> future = this.source.tryRead(this.view.world(), x, z, !this.skipShell);
+      CompletableFuture<ChunkData> future = this.source.tryRead(world, x, z, allowShell);
       if (future == null) {
         break;
       }
       this.plan.advance();
       this.pending.add(key);
       starts++;
-      long version = this.epoch;
-      ChannelHandlerContext ctx = this.context;
-      future.whenComplete((data, error) -> {
-        if (ctx.executor().inEventLoop()) {
-          this.complete(key, version, data, error);
-        } else {
-          ctx.executor().execute(() -> this.complete(key, version, data, error));
-        }
-      });
+      if (future.isDone() && !future.isCompletedExceptionally()) {
+        this.complete(key, version, future.getNow(null), null);
+      } else {
+        future.whenComplete((data, error) -> {
+          if (ctx.executor().inEventLoop()) {
+            this.complete(key, version, data, error);
+          } else {
+            ctx.executor().execute(() -> this.complete(key, version, data, error));
+          }
+        });
+      }
     }
   }
 
@@ -813,13 +830,14 @@ final class ChunkStream extends ChannelDuplexHandler {
         this.retryObsolete(item.key());
         continue;
       }
-      if (!this.takeBudget(item.data().bytes(), now)) {
+      int estimatedWire = Math.max(512, item.data().bytes() >>> 3);
+      if (!this.takeBudget(estimatedWire, now)) {
         break;
       }
       this.removeReady(bestIndex);
       this.pending.remove(item.key());
       this.extended.add(item.key());
-      this.writeChunk(item.key(), item.data(), false, false, null, item.data().bytes(), now);
+      this.writeChunk(item.key(), item.data(), false, false, null, estimatedWire, now);
       sent++;
     }
     return sent;
@@ -911,7 +929,7 @@ final class ChunkStream extends ChannelDuplexHandler {
         this.metrics.suppressed.increment();
         continue;
       }
-      int bytes = lightOnly ? data.signature().lightBytes() + 10 : data.bytes();
+      int bytes = lightOnly ? data.signature().lightBytes() + 10 : Math.max(512, data.bytes() >>> 3);
       if (delta != null) {
         bytes = delta.bytes();
       }
@@ -996,7 +1014,12 @@ final class ChunkStream extends ChannelDuplexHandler {
       this.pacer.sent(bytes, now);
       return;
     }
-    int wireBytes = this.compression.writeTerrain(this.context, key, data, promise, lightOnly, update || resend, bytes);
+    int wireBytes = this.compression.writeTerrain(this.context, key, data, promise, lightOnly, update || resend, data.bytes());
+    int budgetDelta = wireBytes - bytes;
+    if (budgetDelta != 0) {
+      this.playerBudget.adjustLocal(budgetDelta);
+      this.share.adjust(budgetDelta);
+    }
     this.pacer.sent(wireBytes, now);
     if (!lightOnly) {
       data.packet().getExtraPackets().forEach(extra -> {
@@ -1063,8 +1086,8 @@ final class ChunkStream extends ChannelDuplexHandler {
   }
 
   static boolean retained(ViewSnapshot view, int x, int z) {
-    return view.enabled() && Math.abs(x - view.x()) <= view.distance() + RETAIN_MARGIN
-      && Math.abs(z - view.z()) <= view.distance() + RETAIN_MARGIN;
+    return view.enabled()
+      && ChunkTrackingView.isWithinDistance(view.x(), view.z(), view.distance() + RETAIN_MARGIN, x, z, false);
   }
 
   private void rebuildPlan() {
@@ -1076,13 +1099,33 @@ final class ChunkStream extends ChannelDuplexHandler {
     int dx = next.x() - old.x();
     int dz = next.z() - old.z();
     int radius = old.distance() + RETAIN_MARGIN;
-    if (radius == next.distance() + RETAIN_MARGIN && Math.abs(dx) <= 1 && Math.abs(dz) <= 1) {
-      for (int offset = -radius; offset <= radius; offset++) {
-        if (dx != 0) {
-          this.leave(PacketAccess.chunkKey(old.x() - dx * radius, old.z() + offset));
+    int maxStep = Math.max(Math.abs(dx), Math.abs(dz));
+    if (radius == next.distance() + RETAIN_MARGIN && maxStep > 0 && maxStep <= ChunkPlan.MAX_INCREMENTAL_STEP) {
+      if (maxStep == 1) {
+        long[] exits = ChunkOrder.moveOffsets(radius, -dx, -dz, false);
+        int baseX = old.x();
+        int baseZ = old.z();
+        for (long off : exits) {
+          this.leave(PacketAccess.chunkKey(baseX + ChunkPos.getX(off), baseZ + ChunkPos.getZ(off)));
         }
-        if (dz != 0) {
-          this.leave(PacketAccess.chunkKey(old.x() + offset, old.z() - dz * radius));
+      } else {
+        int curX = old.x();
+        int curZ = old.z();
+        int targetX = next.x();
+        int targetZ = next.z();
+        while (curX != targetX || curZ != targetZ) {
+          int sx = Integer.compare(targetX, curX);
+          int sz = Integer.compare(targetZ, curZ);
+          long[] exits = ChunkOrder.moveOffsets(radius, -sx, -sz, false);
+          for (long off : exits) {
+            int px = curX + ChunkPos.getX(off);
+            int pz = curZ + ChunkPos.getZ(off);
+            if (!ChunkTrackingView.isWithinDistance(targetX, targetZ, radius, px, pz, false)) {
+              this.leave(PacketAccess.chunkKey(px, pz));
+            }
+          }
+          curX += sx;
+          curZ += sz;
         }
       }
     } else {
@@ -1119,7 +1162,7 @@ final class ChunkStream extends ChannelDuplexHandler {
     if (this.farPlayers != null) {
       this.farPlayers.forget(key);
     }
-    this.context.write(new ClientboundForgetLevelChunkPacket(new ChunkPos(ChunkPos.getX(key), ChunkPos.getZ(key))));
+    this.compression.writeForget(this.context, key);
     this.needsFlush = true;
   }
 
@@ -1133,7 +1176,8 @@ final class ChunkStream extends ChannelDuplexHandler {
     this.sleepUntil = 0;
     if (this.context != null) {
       boolean interrupted = !this.plan.isEmpty() || !this.pending.isEmpty() || !this.retries.isEmpty();
-      this.epoch++;
+      this.pacer.reset();
+    this.epoch++;
       this.pending.clear();
       this.plan.clear();
       this.clearReady();

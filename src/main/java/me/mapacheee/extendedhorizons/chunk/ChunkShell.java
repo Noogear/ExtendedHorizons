@@ -1,15 +1,11 @@
 package me.mapacheee.extendedhorizons.chunk;
 
-import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.BitStorage;
 import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.DataLayer;
@@ -22,7 +18,6 @@ import org.bukkit.Bukkit;
 import org.bukkit.World;
 
 import java.util.Arrays;
-import java.util.List;
 import java.util.Set;
 
 /**
@@ -77,7 +72,7 @@ final class ChunkShell {
   private static final byte FLAG_OCCLUDER = 2;
   private static final byte FLAG_SAFE_FILL = 4;
 
-  private static final List<String> NON_RENDERED_ENTITY_IDS = List.of(
+  static final Set<String> NON_RENDERED_ENTITY_IDS = Set.of(
     "barrel",
     "furnace",
     "blast_furnace",
@@ -99,13 +94,12 @@ final class ChunkShell {
     "sculk_shrieker",
     "creaking_heart",
     "command_block",
-    "jigsaw"
+    "jigsaw",
+    "structure_block",
+    "test_block",
+    "test_instance_block"
   );
-  private static final Set<String> NON_RENDERED_ID_STRINGS = Set.copyOf(
-    NON_RENDERED_ENTITY_IDS.stream().map(id -> "minecraft:" + id).toList());
-
   private static volatile byte[] stateFlagsCache;
-  private static volatile Set<BlockEntityType<?>> nonRenderedEntities;
   private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
   private static final ThreadLocal<boolean[]> BORDER_LUT_OPEN = ThreadLocal.withInitial(() -> new boolean[257]);
 
@@ -135,27 +129,6 @@ final class ChunkShell {
 
   static boolean supported(ServerLevel level) {
     return level != null;
-  }
-
-  static boolean isNonRenderedContainerId(String id) {
-    return NON_RENDERED_ID_STRINGS.contains(id);
-  }
-
-  static boolean isNonRenderedContainer(BlockEntityType<?> type) {
-    Set<BlockEntityType<?>> types = nonRenderedEntities;
-    if (types == null) {
-      ReferenceOpenHashSet<BlockEntityType<?>> resolved = new ReferenceOpenHashSet<>(NON_RENDERED_ENTITY_IDS.size());
-      for (String path : NON_RENDERED_ENTITY_IDS) {
-        Identifier id = Identifier.tryParse("minecraft:" + path);
-        if (id != null) {
-          BuiltInRegistries.BLOCK_ENTITY_TYPE.getOptional(id).ifPresent(resolved::add);
-        }
-      }
-      resolved.trim();
-      nonRenderedEntities = resolved;
-      types = resolved;
-    }
-    return types.contains(type);
   }
 
   /**
@@ -230,19 +203,31 @@ final class ChunkShell {
 
   static Result apply(ServerLevel level, LevelChunkSection[] sections, DataLayer[] skyLight,
     DataLayer[] blockLight, NeighborBorders borders, ChunkMask mask) {
+    return apply(level, sections, skyLight, blockLight, borders, mask, null, null, 0, 0);
+  }
+
+  static Result apply(ServerLevel level, LevelChunkSection[] sections, DataLayer[] skyLight,
+    DataLayer[] blockLight, NeighborBorders borders, ChunkMask mask,
+    DiskBorderCache diskBorders, java.util.UUID worldId, int cx, int cz) {
     if (!supported(level) || sections.length == 0) {
       return Result.NONE;
     }
-    return apply(Env.of(level), sections, skyLight, blockLight, borders, mask);
+    return apply(Env.of(level), sections, skyLight, blockLight, borders, mask, diskBorders, worldId, cx, cz);
   }
 
   static Result apply(Env env, LevelChunkSection[] sections, DataLayer[] skyLight,
     DataLayer[] blockLight, NeighborBorders borders) {
-    return apply(env, sections, skyLight, blockLight, borders, null);
+    return apply(env, sections, skyLight, blockLight, borders, null, null, null, 0, 0);
   }
 
   static Result apply(Env env, LevelChunkSection[] sections, DataLayer[] skyLight,
     DataLayer[] blockLight, NeighborBorders borders, ChunkMask mask) {
+    return apply(env, sections, skyLight, blockLight, borders, mask, null, null, 0, 0);
+  }
+
+  static Result apply(Env env, LevelChunkSection[] sections, DataLayer[] skyLight,
+    DataLayer[] blockLight, NeighborBorders borders, ChunkMask mask,
+    DiskBorderCache diskBorders, java.util.UUID worldId, int cx, int cz) {
     if (env == null || sections.length == 0) {
       return Result.NONE;
     }
@@ -266,6 +251,9 @@ final class ChunkShell {
     }
     boolean modified = maskOpenTailSections(env, sections, activeSecs, mask, scratch);
     if (activeSecs == 0) {
+      if (diskBorders != null) {
+        diskBorders.putAllOpen(worldId, cx, cz);
+      }
       return modified ? new Result(null, minY, 0, true, Integer.MAX_VALUE) : Result.NONE;
     }
 
@@ -318,7 +306,11 @@ final class ChunkShell {
 
     var ctx = new ApplyCtx(env.blockStrategy(), sections, kind, needWork, fullyUnified, keptBits,
       borders, mask, activeSecs, minSectionY, seamGuardMinSection, upperFiller, lowerFiller, scratch);
-    if (extractOpenBitboards(ctx, cur)) {
+    boolean hasBitboards = extractOpenBitboards(ctx, cur);
+    if (diskBorders != null) {
+      diskBorders.put(worldId, cx, cz, extractFacesFromBitboards(kind, cur, activeSecs, hasBitboards));
+    }
+    if (hasBitboards) {
       suppressIsolatedOpen(ctx, cur, height);
       dilateAndMergeBorders(ctx, cur, nxt, height);
       fillSkippedSections(nxt, kind, needWork, activeSecs);
@@ -333,6 +325,62 @@ final class ChunkShell {
     }
     fillSkippedSections(nxt, kind, needWork, activeSecs);
     return new Result(nxt, minY, height, true, minY + height - 1);
+  }
+
+  private static int packX0(long w) {
+    return (int) ((((w & MASK_X0) * 0x0001_0002_0004_0008L) >>> 48) & 0xFL);
+  }
+
+  private static int packX15(long w) {
+    return (int) (((((w >>> 15) & MASK_X0) * 0x0001_0002_0004_0008L) >>> 48) & 0xFL);
+  }
+
+  private static DiskBorderCache.ChunkFaces extractFacesFromBitboards(byte[] kind, long[][] cur, int active, boolean hasBitboards) {
+    byte[] allOpen = new byte[active];
+    byte[] faceOpenMask = new byte[active];
+    short[][] faceX0 = new short[active][];
+    short[][] faceX15 = new short[active][];
+    short[][] faceZ0 = new short[active][];
+    short[][] faceZ15 = new short[active][];
+    for (int s = 0; s < active; s++) {
+      byte k = kind[s];
+      if (k == KIND_ALL_OPEN) {
+        allOpen[s] = 1;
+        continue;
+      }
+      if (k != KIND_MIXED || !hasBitboards) {
+        continue;
+      }
+      short[] x0 = new short[16];
+      short[] x15 = new short[16];
+      short[] z0 = new short[16];
+      short[] z15 = new short[16];
+      int anyX0 = 0, anyX15 = 0, anyZ0 = 0, anyZ15 = 0;
+      int by = s << 4;
+      for (int dy = 0; dy < 16; dy++) {
+        long[] row = cur[by + dy];
+        long w0 = row[0], w1 = row[1], w2 = row[2], w3 = row[3];
+        int mZ0 = (int) (w0 & 0xFFFFL);
+        int mZ15 = (int) (w3 >>> 48);
+        int mX0 = packX0(w0) | (packX0(w1) << 4) | (packX0(w2) << 8) | (packX0(w3) << 12);
+        int mX15 = packX15(w0) | (packX15(w1) << 4) | (packX15(w2) << 8) | (packX15(w3) << 12);
+        x0[dy] = (short) mX0;
+        x15[dy] = (short) mX15;
+        z0[dy] = (short) mZ0;
+        z15[dy] = (short) mZ15;
+        anyX0 |= mX0;
+        anyX15 |= mX15;
+        anyZ0 |= mZ0;
+        anyZ15 |= mZ15;
+      }
+      int fMask = 0;
+      if (anyX0 != 0) { faceX0[s] = x0; fMask |= DiskBorderCache.OWN_X0; }
+      if (anyX15 != 0) { faceX15[s] = x15; fMask |= DiskBorderCache.OWN_X15; }
+      if (anyZ0 != 0) { faceZ0[s] = z0; fMask |= DiskBorderCache.OWN_Z0; }
+      if (anyZ15 != 0) { faceZ15[s] = z15; fMask |= DiskBorderCache.OWN_Z15; }
+      faceOpenMask[s] = (byte) fMask;
+    }
+    return new DiskBorderCache.ChunkFaces(active, allOpen, faceOpenMask, faceX0, faceX15, faceZ0, faceZ15);
   }
 
   private static boolean maskOpenTailSections(Env env, LevelChunkSection[] sections, int activeSecs,

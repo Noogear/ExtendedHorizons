@@ -47,7 +47,7 @@ public record Config(
     reuseEncodedChunks = reuseEncodedChunks == null || reuseEncodedChunks;
     disabledWorlds = disabledWorlds == null ? Set.of() : Set.copyOf(disabledWorlds);
     distancePermissions = distancePermissions == null ? new DistancePermissions(null, null, null) : distancePermissions;
-    farPlayers = farPlayers == null ? new FarPlayers(null, null, null, null, null) : farPlayers;
+    farPlayers = farPlayers == null ? new FarPlayers(null, null, null, null, null, null) : farPlayers;
     chunkUpdates = chunkUpdates == null ? new ChunkUpdates(null, null) : chunkUpdates;
     antiXray = antiXray == null ? new AntiXray(null, null) : antiXray;
     culling = culling == null ? new Culling(null, null, null) : culling;
@@ -127,12 +127,14 @@ public record Config(
 
   @ConfigSerializable
   public record FarPlayers(Boolean enabled, @Setting("max-per-viewer") Integer maxPerViewer,
-    @Setting("update-ticks") Integer updateTicks, Boolean equipment, Boolean actions) {
+    @Setting("update-ticks") Integer updateTicks, @Setting("slow-sample-ticks") Integer slowSampleTicks,
+    Boolean equipment, Boolean actions) {
 
     public FarPlayers {
       enabled = Boolean.TRUE.equals(enabled);
       maxPerViewer = bounded("far-players.max-per-viewer", maxPerViewer, 12, 1, 64);
       updateTicks = bounded("far-players.update-ticks", updateTicks, 3, 1, 20);
+      slowSampleTicks = bounded("far-players.slow-sample-ticks", slowSampleTicks, 40, 1, 1200);
       equipment = equipment == null || equipment;
       actions = actions == null || actions;
     }
